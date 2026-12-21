@@ -331,7 +331,7 @@ async function doctorPage(view, params) {
     slotsEl.innerHTML = '<span class="muted small">Loading times…</span>';
     const slots = await api(`/doctors/${d.id}/slots?date=${date}`);
     if (!slots.length) { slotsEl.innerHTML = '<p class="muted small">Doctor is not available on this day. Pick another day.</p>'; return; }
-    if (!slots.some((s) => s.available)) { slotsEl.innerHTML = '<p class="muted small">All times are booked on this day. Pick another day.</p>'; return; }
+    if (!slots.some((s) => s.available)) { slotsEl.innerHTML = `<p class="muted small">${date === localDate() ? 'No more free times today.' : 'All times are booked on this day.'} Pick another day.</p>`; return; }
     const groups = {};
     for (const s of slots) (groups[partOfDay(s.time)] ||= []).push(s);
     slotsEl.innerHTML = Object.entries(groups).map(([g, list]) => `<div class="tiny muted slot-group">${g}</div>

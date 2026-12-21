@@ -348,7 +348,7 @@ export function renderAuth(root, { role, title, tagline, icon, extraRegister = '
           <div class="form-error" role="alert"></div>
           <button class="btn block" type="submit">${mode === 'login' ? 'Log in' : 'Create account'}</button>
         </form>
-        <p class="muted small center" style="margin-top:.9rem">No OTP needed. ${mode === 'login' ? 'Forgot password? Ask the clinic owner to reset it.' : ''}</p>
+        <p class="muted small center" style="margin-top:.9rem">No OTP needed. ${mode !== 'login' ? '' : role === 'admin' ? 'Forgot password? Reset it in Supabase → Authentication → Users.' : 'Forgot password? Ask the app owner to reset it.'}</p>
       </div>
     </div></div>`;
     root.querySelectorAll('[data-m]').forEach((b) => { b.onclick = () => { mode = b.dataset.m; draw(); }; });
