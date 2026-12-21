@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0f766e">
+  <title>PhysioConnect</title>
+  <link rel="icon" href="patient/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="shared/ui.css">
+  <style>
+    .home { max-width: 460px; margin: 0 auto; padding: 2rem 1rem; }
+    .home h1 { font-size: 2rem; margin-bottom: .2rem; }
+    .pick { display: flex; gap: 1rem; align-items: center; background: #fff; border: 1px solid var(--line); border-radius: 16px; padding: 1.1rem; margin-top: .9rem; color: inherit; }
+    .pick:hover { border-color: var(--brand); }
+    .pick img { width: 56px; height: 56px; }
+    .pick b { font-size: 1.1rem; display: block; }
+  </style>
+</head>
+<body>
+  <main class="home">
+    <h1>PhysioConnect</h1>
+    <p class="muted">Find a physiotherapist near you. Book, chat, video call and pay by UPI.</p>
+    <a class="pick" href="patient/"><img src="patient/icon.svg" alt=""><span><b>I am a patient</b><span class="small muted">Find a doctor and book a visit</span></span></a>
+    <a class="pick" href="doctor/"><img src="doctor/icon.svg" alt=""><span><b>I am a doctor</b><span class="small muted">Get bookings, chat with patients, get paid</span></span></a>
+    <p class="tiny muted" style="margin-top:2rem">Tip: open your app in Chrome and tap ⋮ → "Add to Home screen" to use it like a normal app.</p>
+  </main>
+</body>
+</html>
