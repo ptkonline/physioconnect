@@ -1,6 +1,30 @@
 // Price list and bills.
 import { api, busy, esc, fmtDate, localDate, modal, rupees, toast } from './core.js';
 
+/** Common physiotherapy services, like the test menu of a lab. The doctor only fills in the price. */
+export const SERVICE_MENU = [
+  ['Check-up', ['Consultation & assessment', 'Follow-up session', 'Posture assessment', 'Gait (walking) assessment']],
+  ['Machine therapy', ['TENS', 'IFT (Interferential therapy)', 'Ultrasound therapy', 'Laser therapy', 'Shortwave diathermy (SWD)', 'Muscle stimulation (EMS)', 'Cervical traction', 'Lumbar traction', 'Shockwave therapy']],
+  ['Hand therapy', ['Manual therapy', 'Joint mobilization', 'Myofascial release', 'Therapeutic massage', 'Dry needling', 'Cupping therapy', 'Kinesio taping']],
+  ['Exercise', ['Exercise therapy session', 'Stretching session', 'Strength training', 'Balance training', 'Walking (gait) training', 'Chest physiotherapy', 'Pelvic floor exercises']],
+  ['Special care', ['Stroke / paralysis rehab', 'Post-surgery rehab', 'Sports injury rehab', 'Child physiotherapy', 'Elderly care session']],
+  ['Other', ['Hot pack', 'Cold pack', 'Wax therapy']],
+];
+const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
+/** Tap-to-add menu; services in `have` are left out. */
+export function serviceMenu(have = []) {
+  return SERVICE_MENU.map(([group, names]) => {
+    const left = names.filter((n) => !have.some((h) => same(h.name, n)));
+    return left.length ? `<div class="menu-group"><div class="tiny muted">${esc(group)}</div>${left.map((n) => `<button type="button" class="chip" data-menu="${esc(n)}">+ ${esc(n)}</button>`).join('')}</div>` : '';
+  }).join('');
+}
+/** Adds the tapped service as a line and asks for its price. */
+export function wireMenu(root, ed) {
+  root.querySelectorAll('[data-menu]').forEach((b) => {
+    b.onclick = () => { b.remove(); ed.add({ name: b.dataset.menu, price: '', qty: 1 }).querySelector('[data-p]').focus(); };
+  });
+}
+
 /** Editable lines (name, price, quantity). Returns { items(), add(line) }. */
 export function linesEditor(box, start, { qty = false, onChange = () => {} } = {}) {
   const add = (x = { name: '', price: '', qty: 1 }) => {
@@ -33,27 +57,30 @@ export function checkLines(items) {
 const sum = (items) => items.reduce((n, x) => n + (Number(x.price) || 0) * (x.qty || 1), 0);
 
 /** Doctor: make or correct the bill of a visit. */
-export function editBill(a, services, done) {
+export function editBill(a, services, done, onServices = () => {}) {
   const first = a.bill?.items || [{ name: a.visit_type === 'home' ? 'Home visit' : 'Clinic visit', price: a.fee, qty: 1 }];
   const { el, close } = modal(`<div class="between"><h2>🧾 ${a.bill ? 'Change bill' : 'Make bill'}</h2><button class="btn ghost sm" data-x>Close</button></div>
     <p class="small muted">${esc(a.patient_name || '')} · ${esc(fmtDate(a.date))}</p>
-    ${services.length ? `<p class="small" style="margin:0">Tap to add from your price list:</p><div class="chips">${services.map((s, i) => `<button type="button" class="chip" data-s="${i}">+ ${esc(s.name)} ${rupees(s.price)}</button>`).join('')}</div>`
-    : '<p class="tiny muted">Tip: save your exercises and prices once in Profile → Price list, then add them here with one tap.</p>'}
+    ${services.length ? `<p class="small" style="margin:0">Tap the services this patient took:</p><div class="chips">${services.map((s, i) => `<button type="button" class="chip" data-s="${i}">+ ${esc(s.name)} ${rupees(s.price)}</button>`).join('')}</div>`
+    : ''}
+    <details class="menu" ${services.length ? '' : 'open'}><summary>${services.length ? 'More services' : 'Choose services'}</summary>${serviceMenu(services)}</details>
     <div class="line q head tiny muted"><span>Service / exercise</span><span>Price ₹</span><span>Qty</span><span></span></div>
     <div data-lines></div>
-    <button type="button" class="btn ghost sm" data-add>+ Add line</button>
+    <button type="button" class="btn ghost sm" data-add>+ Write another service</button>
+    <label class="check small"><input type="checkbox" data-keep checked> Remember new services and prices for next time</label>
     <div class="summary"><div class="between"><b>Total</b><b data-total></b></div>
       ${a.paid_amount ? `<div class="between"><span>Already paid</span><span>${rupees(a.paid_amount)}</span></div>` : ''}</div>
     <div class="form-error"></div><button class="btn block big" data-save>Save & send bill to patient</button>`);
   const ed = linesEditor(el.querySelector('[data-lines]'), [], { qty: true, onChange: () => { el.querySelector('[data-total]').textContent = rupees(sum(ed?.items() || [])); } });
   first.forEach(ed.add);
+  wireMenu(el, ed);
   el.querySelector('[data-x]').onclick = close;
   el.querySelector('[data-add]').onclick = () => ed.add().querySelector('input').focus();
   el.querySelectorAll('[data-s]').forEach((b) => {
     b.onclick = () => {
       const s = services[b.dataset.s];
-      const same = [...el.querySelectorAll('.line:not(.head)')].find((r) => r.querySelector('[data-n]').value === s.name && Number(r.querySelector('[data-p]').value) === s.price);
-      if (same) { const i = same.querySelector('[data-q]'); i.value = Number(i.value) + 1; same.oninput(); } else ed.add({ ...s, qty: 1 });
+      const line = [...el.querySelectorAll('.line:not(.head)')].find((r) => r.querySelector('[data-n]').value === s.name && Number(r.querySelector('[data-p]').value) === s.price);
+      if (line) { const i = line.querySelector('[data-q]'); i.value = Number(i.value) + 1; line.oninput(); } else ed.add({ ...s, qty: 1 });
     };
   });
   el.querySelector('[data-save]').onclick = async (e) => {
@@ -62,6 +89,11 @@ export function editBill(a, services, done) {
       const items = checkLines(ed.items());
       if (!items.length) throw new Error('Add at least one line.');
       await busy(e.target, () => api(`/appointments/${a.id}/bill`, { method: 'POST', body: { items } }));
+      const fresh = items.filter((x, i) => !/^(home|clinic) visit$/i.test(x.name) && !services.some((s) => same(s.name, x.name)) && items.findIndex((y) => same(y.name, x.name)) === i);
+      if (fresh.length && el.querySelector('[data-keep]').checked) {
+        const all = [...services, ...fresh.map(({ name, price }) => ({ name, price }))].slice(0, 40);
+        await api('/me', { method: 'PUT', body: { services: all } }).then(onServices).catch(() => toast('Bill sent, but the new services were not saved to your list.', true));
+      }
       close(); toast('Bill sent to the patient ✓'); done();
     } catch (ex) { err.textContent = ex.message; }
   };

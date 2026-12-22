@@ -1,11 +1,11 @@
 import {
   $, $$, esc, api, toast, localDate, fmtDate, fmtTime, WEEKDAYS, initials, statusBadge, empty,
   onEvent, connectEvents, startRouter, formData, busy, makeMap, pickLocation, modal,
-  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, mapsLink, USE_SUPABASE,
+  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, icon, mapsLink, USE_SUPABASE,
 } from '../shared/core.js';
 import { initCalls } from '../shared/call.js';
 import { cleanLink, prepareVideo, videoTile, wireVideos } from '../shared/video.js';
-import { checkLines, editBill, linesEditor, showBill } from '../shared/bill.js';
+import { checkLines, editBill, linesEditor, serviceMenu, showBill, wireMenu } from '../shared/bill.js';
 
 const root = document.getElementById('app');
 let me = null;
@@ -19,7 +19,7 @@ async function boot() {
   specialties = (await api('/meta').catch(() => ({ specialties: [] }))).specialties;
   if (!me) {
     renderAuth(root, {
-      role: 'doctor', title: 'PhysioConnect for Doctors', tagline: 'Get patients near you. Manage bookings, chats and payments.', icon: '🩻',
+      role: 'doctor', title: 'PhysioConnect for Doctors', tagline: 'Get patients near you. Manage bookings, chats and payments.',
       extraRegister: `<label for="a-sp">Specialty</label><select id="a-sp" name="specialty">${specialties.map((s) => `<option>${esc(s)}</option>`).join('')}</select>`,
       onDone: (u) => { me = u; shell(); if (!u.profile?.clinic_name) location.hash = '#/profile'; },
     });
@@ -30,14 +30,14 @@ async function boot() {
 
 function shell() {
   root.innerHTML = `
-    <header class="topbar"><span class="logo">🩻 PhysioConnect · Doctor</span><a class="who ellipsis" href="#/profile">${esc(me.name)}</a></header>
+    <header class="topbar"><span class="logo"><img src="icon.svg" alt="" width="32" height="32">PhysioConnect<small>Doctor</small></span><a class="who ellipsis" href="#/profile">${esc(me.name)}</a></header>
     <main id="view"></main>
     <nav class="nav" aria-label="Main">
-      <a href="#/" data-nav="/"><span class="ico">🏠</span>Home</a>
-      <a href="#/appointments" data-nav="/appointments"><span class="ico">📅</span>Bookings<span class="dot hidden" data-pending></span></a>
-      <a href="#/patients" data-nav="/patients,/patient/"><span class="ico">👥</span>Patients</a>
-      <a href="#/messages" data-nav="/messages,/chat"><span class="ico">💬</span>Chat<span class="dot hidden" data-unread></span></a>
-      <a href="#/earnings" data-nav="/earnings"><span class="ico">💰</span>Earnings<span class="dot hidden" data-paywait></span></a>
+      <a href="#/" data-nav="/">${icon('home')}Home</a>
+      <a href="#/appointments" data-nav="/appointments">${icon('calendar')}Bookings<span class="dot hidden" data-pending></span></a>
+      <a href="#/patients" data-nav="/patients,/patient/">${icon('users')}Patients</a>
+      <a href="#/messages" data-nav="/messages,/chat">${icon('chat')}Chat<span class="dot hidden" data-unread></span></a>
+      <a href="#/earnings" data-nav="/earnings">${icon('rupee')}Earnings<span class="dot hidden" data-paywait></span></a>
     </nav>`;
   const nav = $('.nav');
   connectEvents();
@@ -134,7 +134,7 @@ function wireAppts(view, reload, list) {
     });
     const appt = list.find((x) => String(x.id) === id);
     const eb = $('[data-editbill]', card), sb = $('[data-showbill]', card);
-    if (eb) eb.onclick = () => editBill(appt, me.profile.services || [], reload);
+    if (eb) eb.onclick = () => editBill(appt, me.profile.services || [], reload, (m) => { me = m; });
     if (sb) sb.onclick = () => showBill(appt);
     const c = $('[data-chat]', card);
     if (c) c.onclick = () => openChat(c.dataset.chat);
@@ -387,10 +387,11 @@ async function profile(view) {
       <label>Name on bank account</label><input name="upi_name" value="${esc(p.upi_name)}" placeholder="As shown in your UPI app">
       <div class="form-error"></div><button class="btn block">Save profile</button>
     </form>
-    <div class="card"><h2>🧾 Price list</h2>
-      <p class="small muted">Your special exercises and services with prices, e.g. Dry needling ₹300. Add them to a bill with one tap. Patients also see this list on your page.</p>
-      <div data-lines></div><button type="button" class="btn ghost sm" data-addline>+ Add service</button>
-      <div class="form-error" data-lineerr></div><button type="button" class="btn block" data-savelines>Save price list</button></div>
+    <div class="card"><h2>🧾 Services & prices</h2>
+      <p class="small muted">Your rate list, like a lab test menu. Tap a service, write your price and save. Then add services to any bill with one tap. Patients also see this list on your page.</p>
+      <div data-lines></div><button type="button" class="btn ghost sm" data-addline>+ Write my own service</button>
+      <details class="menu" ${p.services?.length ? '' : 'open'}><summary>Choose from physiotherapy services</summary>${serviceMenu(p.services || [])}</details>
+      <div class="form-error" data-lineerr></div><button type="button" class="btn block" data-savelines>Save services</button></div>
     <div class="card"><div class="between"><div><h2 style="margin:0">📍 Clinic location</h2>
       <div class="small muted">${p.lat != null ? 'Patients nearby can find you.' : 'Not set – patients cannot find you by distance.'}</div></div>
       <button class="btn sm" data-loc>${p.lat != null ? 'Change' : 'Set on map'}</button></div>
@@ -417,10 +418,11 @@ async function profile(view) {
     try { me = await busy($('button', e.target), () => api('/me', { method: 'PUT', body: formData(e.target) })); $('.who').textContent = me.name; toast('Profile saved'); } catch (ex) { err.textContent = ex.message; }
   };
   const ed = linesEditor($('[data-lines]', view), p.services || []);
+  wireMenu(view, ed);
   $('[data-addline]', view).onclick = () => ed.add().querySelector('input').focus();
   $('[data-savelines]', view).onclick = async (e) => {
     const err = $('[data-lineerr]', view); err.textContent = '';
-    try { const services = checkLines(ed.items()); me = await busy(e.target, () => api('/me', { method: 'PUT', body: { services } })); toast('Price list saved'); } catch (ex) { err.textContent = ex.message; }
+    try { const services = checkLines(ed.items()); me = await busy(e.target, () => api('/me', { method: 'PUT', body: { services } })); toast('Services saved'); } catch (ex) { err.textContent = ex.message; }
   };
   $('[data-loc]', view).onclick = async () => {
     const pt = await pickLocation(p.lat != null ? p : null, 'Clinic location');

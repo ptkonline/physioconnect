@@ -38,21 +38,21 @@ function banner(html, onYes) {
 export async function initPush(onCheckCall) {
   const snoozed = Date.now() - Number(localStorage.getItem(SNOOZE) || 0) < 24 * 3600e3;
   if (isIOS() && !installed()) {
-    if (!snoozed) banner('🔔 <b>Get call alerts on iPhone:</b> tap Share → "Add to Home Screen", then open the app from there.');
+    if (!snoozed) banner('🔔 <b>Get calls and alerts on iPhone:</b> tap Share → "Add to Home Screen", then open the app from there.');
     return;
   }
   if (!supported()) return;
   if (Notification.permission === 'denied') {
-    if (!snoozed) banner('🔕 <b>Call alerts are blocked.</b> Allow Notifications for this site in your browser settings, or you will miss calls.');
+    if (!snoozed) banner('🔕 <b>Alerts are blocked.</b> Allow Notifications for this site in your browser settings, or you will miss calls.');
     return;
   }
   try { await navigator.serviceWorker.register('sw.js'); } catch { return; }
-  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.type === 'check-call') onCheckCall(); });
+  navigator.serviceWorker.addEventListener('message', (e) => { if (e.data?.type === 'check-call') onCheckCall(); else if (e.data?.type === 'open') location.hash = e.data.url; });
   if (Notification.permission === 'granted') { subscribe().catch((e) => console.warn('Call alerts:', e.message)); return; }
   if (snoozed) return;
-  banner('🔔 <b>Don\'t miss calls.</b> Let your phone ring even when the app is closed.', async () => {
+  banner('🔔 <b>Turn on alerts.</b> Get calls, bookings and messages even when the app is closed.', async () => {
     if (await Notification.requestPermission() !== 'granted') { toast('Alerts are off. You can allow them in browser settings.', true); return; }
-    try { await subscribe(); toast('Call alerts are on ✓'); } catch (e) { toast('Could not turn on alerts: ' + e.message, true); }
+    try { await subscribe(); toast('Alerts are on ✓'); } catch (e) { toast('Could not turn on alerts: ' + e.message, true); }
   });
 }
 
@@ -61,7 +61,7 @@ export async function showCallAlert(conv, name, video) {
   if (!supported() || Notification.permission !== 'granted') return;
   const reg = await navigator.serviceWorker.getRegistration();
   await reg?.showNotification(`📞 ${name} is calling`, {
-    body: `Incoming ${video ? 'video' : 'voice'} call. Tap to answer.`, tag: `call-${conv}`, icon: 'icon.svg',
+    body: `Incoming ${video ? 'video' : 'voice'} call. Tap to answer.`, tag: `call-${conv}`, icon: 'icon-192.png',
     data: { conv }, requireInteraction: true, vibrate: [600, 300, 600],
   });
 }

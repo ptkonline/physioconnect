@@ -1,7 +1,7 @@
 import {
   $, $$, esc, api, toast, localDate, addDays, fmtDate, fmtTime, WEEKDAYS, initials, km, statusBadge, empty,
   mapsLink, onEvent, connectEvents, startRouter, formData, busy, getLocation, makeMap, pickLocation, modal,
-  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf,
+  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, icon,
 } from '../shared/core.js';
 import { initCalls } from '../shared/call.js';
 import { videoTile, wireVideos } from '../shared/video.js';
@@ -32,7 +32,7 @@ async function boot() {
   specialties = (await api('/meta').catch(() => ({ specialties: [] }))).specialties;
   if (!me) {
     renderAuth(root, {
-      role: 'patient', title: 'PhysioConnect', tagline: 'Expert physiotherapy at clinic or at home', icon: '🩺',
+      role: 'patient', title: 'PhysioConnect', tagline: 'Expert physiotherapy at clinic or at home',
       onDone: (u) => { me = u; shell(); },
     });
     return;
@@ -43,14 +43,14 @@ async function boot() {
 function shell() {
   coords = me.profile?.lat != null ? { lat: me.profile.lat, lng: me.profile.lng } : null;
   root.innerHTML = `
-    <header class="topbar"><span class="logo">🩺 PhysioConnect</span><a class="who ellipsis" href="#/profile">${esc(me.name)}</a></header>
+    <header class="topbar"><span class="logo"><img src="icon.svg" alt="" width="32" height="32">PhysioConnect</span><a class="who ellipsis" href="#/profile">${esc(me.name)}</a></header>
     <main id="view"></main>
     <nav class="nav" aria-label="Main">
-      <a href="#/" data-nav="/,/find,/doctor,/booked"><span class="ico">🏠</span>Home</a>
-      <a href="#/appointments" data-nav="/appointments"><span class="ico">📅</span>My visits<span class="dot hidden" data-topay></span></a>
-      <a href="#/messages" data-nav="/messages,/chat"><span class="ico">💬</span>Chat<span class="dot hidden" data-unread></span></a>
-      <a href="#/exercises" data-nav="/exercises"><span class="ico">🏃</span>Exercises</a>
-      <a href="#/profile" data-nav="/profile"><span class="ico">👤</span>Profile</a>
+      <a href="#/" data-nav="/,/find,/doctor,/booked">${icon('home')}Home</a>
+      <a href="#/appointments" data-nav="/appointments">${icon('calendar')}My visits<span class="dot hidden" data-topay></span></a>
+      <a href="#/messages" data-nav="/messages,/chat">${icon('chat')}Chat<span class="dot hidden" data-unread></span></a>
+      <a href="#/exercises" data-nav="/exercises">${icon('move')}Exercises</a>
+      <a href="#/profile" data-nav="/profile">${icon('user')}Profile</a>
     </nav>`;
   const nav = $('.nav');
   connectEvents();

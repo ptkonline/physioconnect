@@ -84,6 +84,20 @@ export const payBadge = (a) => (a.status === 'declined' || (a.status === 'cancel
   : `<span class="badge pay-${esc(a.pay_status)}">${a.pay_status === 'paid' ? '✓ ' : '₹ '}${a.pay_status === 'unpaid' && a.paid_amount ? `${rupees(dueOf(a))} left to pay` : esc(PAY[a.pay_status] || a.pay_status)}</span>`);
 /** What is still to be paid (a bill can add to an amount that was already paid). */
 export const dueOf = (a) => Math.max(0, a.fee - (a.paid_amount || 0));
+// ---------- icons (drawn here, so they look the same on every phone) ----------
+const ICONS = {
+  home: '<path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/>',
+  calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4"/><path d="m9 15.5 2 2 4-4"/>',
+  chat: '<path d="M21 12a8 8 0 0 1-8 8H4l1.6-3.2A8 8 0 1 1 21 12z"/><path d="M9 12h.01M13 12h.01M17 12h.01"/>',
+  move: '<circle cx="14.5" cy="4.5" r="2"/><path d="M5 9.5c2.5-2 5-1.500 6.500 0S15.500 12 19 10M11.500 9.500 10 15l4 2.500V22M9.800 14.500C9 17.500 7 18.500 4 18.500"/>',
+  user: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.600-6.500 8-6.500s8 2.500 8 6.500"/>',
+  users: '<circle cx="9" cy="8" r="3.500"/><path d="M2.500 20c0-3.500 2.900-5.500 6.500-5.500s6.500 2 6.500 5.500M16 4.800a3.500 3.500 0 0 1 0 6.400M18 14.900c2.200.7 3.500 2.500 3.500 5.100"/>',
+  rupee: '<rect x="2.500" y="5" width="19" height="14" rx="3"/><path d="M9 9h6M9 12h6M9.500 9c4 0 4 4.500 0 4.500l3.500 2.500"/>',
+  chart: '<path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/>',
+  doctor: '<path d="M6 3v5a5 5 0 0 0 10 0V3M4 3h3M15 3h3M11 13v2.500a5 5 0 0 0 10 0V14"/><circle cx="21" cy="12" r="1.500"/>',
+  settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+};
+export const icon = (name) => `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name]}</svg>`;
 export const rupees = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
 
 /** Requested → Confirmed → Completed progress line (like a delivery tracker). */
@@ -330,12 +344,12 @@ export function pickLocation(initial, title = 'Choose location') {
 }
 
 // ---------- login / register ----------
-export function renderAuth(root, { role, title, tagline, icon, extraRegister = '', onDone, allowRegister = true, startMode = 'login', note = '' }) {
+export function renderAuth(root, { role, title, tagline, extraRegister = '', onDone, allowRegister = true, startMode = 'login', note = '' }) {
   let mode = allowRegister ? startMode : 'login';
   function draw() {
     root.innerHTML = `
     <div class="auth"><div class="box">
-      <div class="brand"><div class="mark">${icon}</div><h1>${esc(title)}</h1><p>${esc(tagline)}</p></div>
+      <div class="brand"><img class="mark" src="icon.svg" alt="" width="84" height="84"><h1>${esc(title)}</h1><p>${esc(tagline)}</p></div>
       <div class="card">
         ${note ? `<div class="card notice tight small">${note}</div>` : ''}
         ${allowRegister ? `<div class="tabs"><button data-m="login" class="${mode === 'login' ? 'on' : ''}">Log in</button>
@@ -346,6 +360,7 @@ export function renderAuth(root, { role, title, tagline, icon, extraRegister = '
           <input id="a-phone" name="phone" type="tel" inputmode="numeric" autocomplete="tel" placeholder="10-digit mobile" required>
           <label for="a-pass">Password</label>
           <input id="a-pass" name="password" type="password" autocomplete="${mode === 'login' ? 'current-password' : 'new-password'}" required minlength="6" placeholder="${mode === 'register' ? 'At least 6 characters' : ''}">
+          <label class="check small show-pass"><input type="checkbox" data-show> Show password</label>
           ${mode === 'register' ? extraRegister : ''}
           <div class="form-error" role="alert"></div>
           <button class="btn block" type="submit">${mode === 'login' ? 'Log in' : 'Create account'}</button>
@@ -355,6 +370,7 @@ export function renderAuth(root, { role, title, tagline, icon, extraRegister = '
     </div></div>`;
     root.querySelectorAll('[data-m]').forEach((b) => { b.onclick = () => { mode = b.dataset.m; draw(); }; });
     const form = root.querySelector('form');
+    form.querySelector('[data-show]').onchange = (e) => { form.password.type = e.target.checked ? 'text' : 'password'; };
     form.onsubmit = async (e) => {
       e.preventDefault();
       const err = form.querySelector('.form-error');

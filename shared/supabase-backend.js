@@ -44,6 +44,12 @@ async function signedIn() {
   return data.session;
 }
 
+/** Tells the other person's phone about it (even when their app is closed). Never blocks or fails the action itself. */
+const alertOther = (event) => (row) => {
+  if (row?.id) sb.functions.invoke('call-push', { body: { action: 'event', event, id: Number(row.id) } }).catch(() => {});
+  return row;
+};
+
 export async function sbApi(path, { method = 'GET', body = {} } = {}) {
   const [p, qs] = path.split('?');
   const q = new URLSearchParams(qs || '');
@@ -139,16 +145,16 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
       p_doctor: String(body.doctor_id), p_date: body.date, p_time: body.time,
       p_visit_type: body.visit_type || 'clinic', p_reason: body.reason || '',
       p_address: body.address || '', p_lat: num(body.lat), p_lng: num(body.lng),
-    });
+    }).then(alertOther('booked'));
   }
   if (is('POST', /^\/appointments\/\d+\/status$/)) {
-    return rpc('set_appointment_status', { p_id: Number(id()), p_status: body.status, p_note: body.note ?? null });
+    return rpc('set_appointment_status', { p_id: Number(id()), p_status: body.status, p_note: body.note ?? null }).then(alertOther('status'));
   }
-  if (is('POST', /^\/appointments\/\d+\/pay$/)) return rpc('claim_payment', { p_id: Number(id()), p_ref: body.ref || '' });
+  if (is('POST', /^\/appointments\/\d+\/pay$/)) return rpc('claim_payment', { p_id: Number(id()), p_ref: body.ref || '' }).then(alertOther('claimed'));
   if (is('POST', /^\/appointments\/\d+\/payment$/)) {
-    return rpc('confirm_payment', { p_id: Number(id()), p_received: !!body.received, p_method: body.method || null });
+    return rpc('confirm_payment', { p_id: Number(id()), p_received: !!body.received, p_method: body.method || null }).then(body.received ? alertOther('paid') : (r) => r);
   }
-  if (is('POST', /^\/appointments\/\d+\/bill$/)) return rpc('save_bill', { p_id: Number(id()), p_items: body.items });
+  if (is('POST', /^\/appointments\/\d+\/bill$/)) return rpc('save_bill', { p_id: Number(id()), p_items: body.items }).then(alertOther('bill'));
   if (is('POST', /^\/appointments\/\d+\/review$/)) {
     return rpc('rate_appointment', { p_id: Number(id()), p_rating: Number(body.rating), p_comment: body.comment || '' });
   }
@@ -172,7 +178,7 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
   if (is('GET', /^\/conversations\/\d+\/messages$/)) {
     return rpc('conversation_messages', { p_conv: Number(id()), p_after: Number(q.get('after')) || 0 });
   }
-  if (is('POST', /^\/conversations\/\d+\/messages$/)) return rpc('send_message', { p_conv: Number(id()), p_body: body.body });
+  if (is('POST', /^\/conversations\/\d+\/messages$/)) return rpc('send_message', { p_conv: Number(id()), p_body: body.body }).then(alertOther('message'));
   if (is('POST', /^\/conversations\/\d+\/read$/)) return rpc('mark_read', { p_conv: Number(id()) });
 
   // patients (doctor)

@@ -1,7 +1,7 @@
 // Owner (admin) panel: see everything happening in the app and fix problems.
 import {
   $, $$, esc, api, toast, localDate, fmtDate, fmtTime, initials, statusBadge, empty, payBadge, rupees,
-  startRouter, busy, modal, renderAuth, USE_SUPABASE, mapsLink,
+  startRouter, busy, modal, renderAuth, USE_SUPABASE, mapsLink, icon,
 } from '../shared/core.js';
 import { SUPABASE_URL } from '../shared/config.js';
 
@@ -21,7 +21,7 @@ async function boot() {
   if (!me) {
     const { exists } = await api('/admin/exists').catch(() => ({ exists: true }));
     renderAuth(root, {
-      role: 'admin', title: 'PhysioConnect Owner', tagline: 'See and manage everything in your app', icon: '📊',
+      role: 'admin', title: 'PhysioConnect Owner', tagline: 'See and manage everything in your app',
       allowRegister: !exists, startMode: exists ? 'login' : 'register',
       note: exists ? '' : '<b>First time:</b> create the owner account. Only ONE owner account can ever be made, so keep this mobile number and password safe.',
       onDone: (u) => { me = u; shell(); },
@@ -33,14 +33,14 @@ async function boot() {
 
 function shell() {
   root.innerHTML = `
-    <header class="topbar"><span class="logo">📊 PhysioConnect · Owner</span><span class="who ellipsis">${esc(me.name)}</span></header>
+    <header class="topbar"><span class="logo"><img src="icon.svg" alt="" width="32" height="32">PhysioConnect<small>Owner</small></span><span class="who ellipsis">${esc(me.name)}</span></header>
     <main id="view"></main>
     <nav class="nav" aria-label="Main">
-      <a href="#/" data-nav="/"><span class="ico">📈</span>Overview</a>
-      <a href="#/bookings" data-nav="/bookings"><span class="ico">📅</span>Bookings</a>
-      <a href="#/doctors" data-nav="/doctors"><span class="ico">🩻</span>Doctors</a>
-      <a href="#/patients" data-nav="/patients"><span class="ico">👥</span>Patients</a>
-      <a href="#/settings" data-nav="/settings"><span class="ico">⚙️</span>Settings</a>
+      <a href="#/" data-nav="/">${icon('chart')}Overview</a>
+      <a href="#/bookings" data-nav="/bookings">${icon('calendar')}Bookings</a>
+      <a href="#/doctors" data-nav="/doctors">${icon('doctor')}Doctors</a>
+      <a href="#/patients" data-nav="/patients">${icon('users')}Patients</a>
+      <a href="#/settings" data-nav="/settings">${icon('settings')}Settings</a>
     </nav>`;
   const nav = $('.nav');
   startRouter([
