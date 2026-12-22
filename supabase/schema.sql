@@ -147,6 +147,40 @@ create table if not exists public.app_settings (
 insert into public.app_settings (id) values (1) on conflict (id) do nothing;
 alter table public.app_settings enable row level security;  -- read/write only through functions
 
+-- v4: call alerts on phones, exercise videos, home address, separate home fee, price list and bills
+create table if not exists public.push_subs (
+  endpoint text primary key,
+  user_id uuid not null references public.profiles(id) on delete cascade,
+  p256dh text not null,
+  auth text not null,
+  created_at timestamptz not null default now()
+);
+create index if not exists push_subs_user on public.push_subs (user_id);
+alter table public.push_subs enable row level security;
+-- Keys that sign the alerts. The call-push function makes them on first use; the apps can never read them.
+create table if not exists public.push_keys (id int primary key default 1 check (id = 1), public_key text not null, private_key text not null);
+alter table public.push_keys enable row level security;
+revoke all on public.push_subs, public.push_keys from anon, authenticated;
+grant select, insert, delete on public.push_subs, public.push_keys to service_role;
+grant select on public.call_signals to service_role;
+
+alter table public.exercises add column if not exists video_path text not null default '';
+alter table public.exercises add column if not exists video_url text not null default '';
+alter table public.doctor_profiles add column if not exists home_fee int not null default 0;  -- 0 = same as clinic fee
+alter table public.doctor_profiles add column if not exists services jsonb not null default '[]'::jsonb;  -- [{name, price}]
+alter table public.appointments add column if not exists visit_address text not null default '';
+alter table public.appointments add column if not exists visit_lat float8;
+alter table public.appointments add column if not exists visit_lng float8;
+alter table public.appointments add column if not exists bill jsonb;
+create sequence if not exists public.bill_no_seq;
+revoke all on sequence public.bill_no_seq from anon, authenticated;
+do $$ begin
+  if not exists (select 1 from information_schema.columns where table_schema = 'public' and table_name = 'appointments' and column_name = 'paid_amount') then
+    alter table public.appointments add column paid_amount int not null default 0;
+    update public.appointments set paid_amount = fee where pay_status = 'paid';
+  end if;
+end $$;
+
 -- ---------- row level security: users can only READ their own rows directly ----------
 -- All writes go through the functions below (they check who is calling).
 alter table public.profiles enable row level security;
@@ -237,10 +271,28 @@ language sql stable security definer set search_path = public as $$
   select exists (select 1 from appointments where doctor_id = d and patient_id = p)
       or exists (select 1 from conversations where doctor_id = d and patient_id = p) $$;
 
+-- Checks a price list ([{name, price}]) or bill lines ([{name, price, qty}]).
+create or replace function public._clean_items(p jsonb, with_qty boolean) returns jsonb
+language plpgsql stable set search_path = public as $$
+declare x jsonb; nm text; res jsonb := '[]'::jsonb;
+begin
+  if p is null or jsonb_typeof(p) <> 'array' or jsonb_array_length(p) > 40 then perform app_fail(400, 'Please check the list (max 40 lines).'); end if;
+  for x in select * from jsonb_array_elements(p) loop
+    nm := btrim(coalesce(x->>'name', ''));
+    if char_length(nm) < 2 or char_length(nm) > 80 then perform app_fail(400, 'Each line needs a name (2-80 letters).'); end if;
+    if coalesce(x->>'price', '') !~ '^[0-9]{1,6}$' or (x->>'price')::int > 100000 then perform app_fail(400, 'Price must be 0 to 100000 (numbers only).'); end if;
+    if with_qty then
+      if coalesce(x->>'qty', '1') !~ '^[0-9]{1,3}$' or coalesce(x->>'qty', '1')::int not between 1 and 100 then perform app_fail(400, 'Quantity must be 1 to 100.'); end if;
+      res := res || jsonb_build_object('name', nm, 'price', (x->>'price')::int, 'qty', coalesce(x->>'qty', '1')::int);
+    else res := res || jsonb_build_object('name', nm, 'price', (x->>'price')::int); end if;
+  end loop;
+  return res;
+end $$;
+
 create or replace function public._doctor_json(d public.doctor_profiles, nm text, flat float8, flng float8) returns jsonb
 language sql stable security definer set search_path = public as $$
   select jsonb_build_object('id', d.user_id, 'name', nm, 'specialty', d.specialty, 'qualification', d.qualification,
-    'experience_years', d.experience_years, 'fee', d.fee, 'bio', d.bio, 'clinic_name', d.clinic_name,
+    'experience_years', d.experience_years, 'fee', d.fee, 'home_fee', d.home_fee, 'services', d.services, 'bio', d.bio, 'clinic_name', d.clinic_name,
     'address', d.address, 'city', d.city, 'lat', d.lat, 'lng', d.lng, 'home_visit', d.home_visit,
     'accepting', d.accepting, 'slot_minutes', d.slot_minutes, 'upi_id', d.upi_id, 'upi_name', d.upi_name,
     'rating', (select round(avg(r.rating)::numeric, 1) from public.reviews r where r.doctor_id = d.user_id),
@@ -342,7 +394,12 @@ begin
     if p ? 'upi_name' then
       update doctor_profiles set upi_name = left(btrim(coalesce(p->>'upi_name', '')), 80) where user_id = uid;
     end if;
+    if p ? 'home_fee' and (coalesce(nullif(p->>'home_fee', '')::int, 0) not between 0 and 100000) then
+      perform app_fail(400, 'Home visit fee must be 0 to 100000.');
+    end if;
+    if p ? 'services' then update doctor_profiles set services = _clean_items(p->'services', false) where user_id = uid; end if;
     update doctor_profiles set
+      home_fee = case when p ? 'home_fee' then coalesce(nullif(p->>'home_fee', '')::int, 0) else home_fee end,
       specialty = case when p ? 'specialty' then p->>'specialty' else specialty end,
       qualification = case when p ? 'qualification' then btrim(coalesce(p->>'qualification', '')) else qualification end,
       experience_years = case when p ? 'experience_years' then coalesce(nullif(p->>'experience_years', '')::int, 0) else experience_years end,
@@ -467,7 +524,8 @@ begin
     'reason', a.reason, 'doctor_note', a.doctor_note, 'created_at', a.created_at, 'updated_at', a.updated_at,
     'patient_id', a.patient_id, 'doctor_id', a.doctor_id,
     'fee', coalesce(nullif(a.fee, 0), d.fee, 0), 'pay_status', a.pay_status, 'pay_method', a.pay_method,
-    'pay_ref', a.pay_ref, 'paid_at', a.paid_at,
+    'pay_ref', a.pay_ref, 'paid_at', a.paid_at, 'paid_amount', a.paid_amount, 'bill', a.bill,
+    'visit_address', a.visit_address, 'visit_lat', a.visit_lat, 'visit_lng', a.visit_lng,
     'review', case when rv.rating is null then null else jsonb_build_object('rating', rv.rating, 'comment', rv.comment) end);
   if a.doctor_id = viewer then
     select name, phone into pn, pp from profiles where id = a.patient_id;
@@ -493,17 +551,26 @@ begin
     order by date desc, time desc limit 300) x);
 end $$;
 
+drop function if exists public.book_appointment(uuid, date, text, text, text);
 create or replace function public.book_appointment(p_doctor uuid, p_date date, p_time text,
-  p_visit_type text default 'clinic', p_reason text default '') returns jsonb
+  p_visit_type text default 'clinic', p_reason text default '',
+  p_address text default '', p_lat float8 default null, p_lng float8 default null) returns jsonb
 language plpgsql security definer set search_path = public as $$
-declare uid uuid := _uid(); doc record; slot jsonb; new_id bigint; today date := (now() at time zone _tz())::date;
+declare uid uuid := _uid(); doc record; slot jsonb; new_id bigint; price int; today date := (now() at time zone _tz())::date;
 begin
   if _role(uid) <> 'patient' then perform app_fail(403, 'Only patients can book.'); end if;
-  select home_visit, fee into doc from doctor_profiles where user_id = p_doctor;
+  select home_visit, fee, home_fee into doc from doctor_profiles where user_id = p_doctor;
   if not found then perform app_fail(404, 'Doctor not found.'); end if;
   p_visit_type := coalesce(nullif(p_visit_type, ''), 'clinic');
   if p_visit_type not in ('clinic','home') then perform app_fail(400, 'Visit type is not valid.'); end if;
   if p_visit_type = 'home' and not doc.home_visit then perform app_fail(400, 'This doctor does not offer home visits.'); end if;
+  p_address := btrim(coalesce(p_address, ''));
+  if p_visit_type = 'home' then
+    if char_length(p_address) < 8 then perform app_fail(400, 'Please write your full home address so the doctor can reach you.'); end if;
+    if char_length(p_address) > 400 then perform app_fail(400, 'Address is too long (max 400).'); end if;
+    if (p_lat is null) <> (p_lng is null) or abs(coalesce(p_lat, 0)) > 90 or abs(coalesce(p_lng, 0)) > 180 then perform app_fail(400, 'Invalid location.'); end if;
+  else p_address := ''; p_lat := null; p_lng := null; end if;
+  price := case when p_visit_type = 'home' and doc.home_fee > 0 then doc.home_fee else doc.fee end;
   if p_date > today + 60 then perform app_fail(400, 'You can book up to 60 days ahead.'); end if;
   if char_length(coalesce(p_reason, '')) > 500 then perform app_fail(400, 'Reason is too long (max 500).'); end if;
   select e into slot from jsonb_array_elements(doctor_slots(p_doctor, p_date)) e where e->>'time' = p_time;
@@ -511,9 +578,10 @@ begin
     perform app_fail(409, 'This time is no longer available. Please pick another slot.');
   end if;
   begin
-    insert into appointments (patient_id, doctor_id, date, time, visit_type, reason, fee, commission)
-      values (uid, p_doctor, p_date, p_time, p_visit_type, btrim(coalesce(p_reason, '')), doc.fee,
-              least(doc.fee, (select commission from app_settings where id = 1))) returning id into new_id;
+    insert into appointments (patient_id, doctor_id, date, time, visit_type, reason, fee, visit_address, visit_lat, visit_lng, commission)
+      values (uid, p_doctor, p_date, p_time, p_visit_type, btrim(coalesce(p_reason, '')), price, p_address,
+              round(p_lat::numeric, 6), round(p_lng::numeric, 6),
+              least(price, (select commission from app_settings where id = 1))) returning id into new_id;
   exception when unique_violation then
     perform app_fail(409, 'This time was just booked. Please pick another slot.');
   end;
@@ -644,7 +712,7 @@ end $$;
 create or replace function public._ex_json(e public.exercises) returns jsonb
 language sql stable security definer set search_path = public as $$
   select jsonb_build_object('id', e.id, 'doctor_id', e.doctor_id, 'patient_id', e.patient_id, 'title', e.title,
-    'instructions', e.instructions, 'sets_reps', e.sets_reps, 'active', e.active, 'created_at', e.created_at,
+    'instructions', e.instructions, 'sets_reps', e.sets_reps, 'active', e.active, 'created_at', e.created_at, 'video_path', e.video_path, 'video_url', e.video_url,
     'doctor_name', (select name from profiles where id = e.doctor_id),
     'patient_name', (select name from profiles where id = e.patient_id),
     'done_today', exists (select 1 from exercise_logs l where l.exercise_id = e.id and l.date = (now() at time zone _tz())::date),
@@ -658,25 +726,30 @@ begin
           where e.active and (case when r = 'patient' then e.patient_id = uid else e.doctor_id = uid and e.patient_id = p_patient end));
 end $$;
 
-create or replace function public.add_exercise(p_patient uuid, p_title text, p_instructions text default '', p_sets_reps text default '') returns jsonb
+drop function if exists public.add_exercise(uuid, text, text, text);
+create or replace function public.add_exercise(p_patient uuid, p_title text, p_instructions text default '', p_sets_reps text default '',
+  p_video_path text default '', p_video_url text default '') returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare uid uuid := _uid(); e exercises;
 begin
   if _role(uid) <> 'doctor' or not _has_relation(uid, p_patient) then perform app_fail(403, 'You can assign exercises only to your patients.'); end if;
   if char_length(btrim(coalesce(p_title, ''))) < 2 then perform app_fail(400, 'Exercise name is required.'); end if;
-  insert into exercises (doctor_id, patient_id, title, instructions, sets_reps)
-    values (uid, p_patient, left(btrim(p_title), 120), left(btrim(coalesce(p_instructions, '')), 1000), left(btrim(coalesce(p_sets_reps, '')), 120))
+  p_video_url := btrim(coalesce(p_video_url, '')); p_video_path := coalesce(p_video_path, '');
+  if p_video_url <> '' and (char_length(p_video_url) > 300 or p_video_url !~ '^https://[^[:space:]<>"'']+$') then perform app_fail(400, 'Video link is not valid.'); end if;
+  if p_video_path <> '' and p_video_path !~ ('^' || uid::text || '/[a-z0-9-]{8,60}[.](mp4|webm|mov)$') then perform app_fail(400, 'Video is not valid.'); end if;
+  insert into exercises (doctor_id, patient_id, title, instructions, sets_reps, video_path, video_url)
+    values (uid, p_patient, left(btrim(p_title), 120), left(btrim(coalesce(p_instructions, '')), 1000), left(btrim(coalesce(p_sets_reps, '')), 120), p_video_path, p_video_url)
     returning * into e;
   return _ex_json(e);
 end $$;
 
 create or replace function public.remove_exercise(p_id bigint) returns jsonb
 language plpgsql security definer set search_path = public as $$
-declare uid uuid := _uid();
+declare uid uuid := _uid(); vp text;
 begin
-  update exercises set active = false where id = p_id and doctor_id = uid;
+  update exercises set active = false where id = p_id and doctor_id = uid returning video_path into vp;
   if not found then perform app_fail(404, 'Exercise not found.'); end if;
-  return jsonb_build_object('ok', true);
+  return jsonb_build_object('ok', true, 'video_path', vp);
 end $$;
 
 create or replace function public.set_exercise_done(p_id bigint, p_done boolean) returns jsonb
@@ -739,14 +812,43 @@ begin
   if p_received then
     m := coalesce(nullif(p_method, ''), nullif(a.pay_method, ''), 'cash');
     if m not in ('upi','cash') then perform app_fail(400, 'Payment method is not valid.'); end if;
-    update appointments set pay_status = 'paid', pay_method = m, paid_at = now(), updated_at = now() where id = p_id;
+    update appointments set pay_status = 'paid', pay_method = m, paid_at = now(), paid_amount = fee, updated_at = now() where id = p_id;
   else
-    update appointments set pay_status = 'unpaid', pay_method = '', pay_ref = '', paid_at = null, updated_at = now() where id = p_id;
+    -- a claim that did not arrive keeps any earlier part payment; undoing a received payment clears it
+    update appointments set pay_status = 'unpaid', pay_method = '', pay_ref = '', updated_at = now(),
+      paid_amount = case when a.pay_status = 'paid' then 0 else paid_amount end,
+      paid_at = case when a.pay_status = 'paid' or paid_amount = 0 then null else paid_at end where id = p_id;
   end if;
   return _appt_json(p_id, uid);
 end $$;
 
 -- ---------- ratings ----------
+-- The doctor makes (or corrects) the bill. The total becomes the amount to pay; anything already paid is kept.
+create or replace function public.save_bill(p_id bigint, p_items jsonb) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare uid uuid := _uid(); a appointments; d doctor_profiles; items jsonb; total bigint; bill_no text;
+begin
+  select * into a from appointments where id = p_id for update;
+  if not found or a.doctor_id <> uid then perform app_fail(404, 'Appointment not found.'); end if;
+  if a.status not in ('confirmed','completed') then perform app_fail(400, 'Accept the booking first, then make the bill.'); end if;
+  if a.pay_status = 'claimed' then perform app_fail(400, 'First check the payment the patient sent, then change the bill.'); end if;
+  items := _clean_items(p_items, true);
+  select coalesce(sum((x->>'price')::bigint * (x->>'qty')::int), 0) into total from jsonb_array_elements(items) x;
+  if total < 1 or total > 1000000 then perform app_fail(400, 'Bill total must be 1 to 1000000.'); end if;
+  if total < a.paid_amount then perform app_fail(400, 'Total cannot be less than the amount already paid.'); end if;
+  select * into d from doctor_profiles where user_id = uid;
+  bill_no := coalesce(a.bill->>'no', 'PC-' || lpad(nextval('bill_no_seq')::text, 5, '0'));
+  update appointments set fee = total::int, updated_at = now(),
+    pay_status = case when a.paid_amount > 0 and a.paid_amount = total then 'paid' else 'unpaid' end,
+    bill = jsonb_build_object('no', bill_no, 'items', items, 'total', total, 'made_at', now(),
+      'clinic_name', d.clinic_name, 'clinic_address', concat_ws(', ', nullif(d.address, ''), nullif(d.city, '')),
+      'doctor_name', (select name from profiles where id = uid), 'doctor_phone', (select phone from profiles where id = uid),
+      'qualification', d.qualification, 'specialty', d.specialty,
+      'patient_name', (select name from profiles where id = a.patient_id), 'patient_phone', (select phone from profiles where id = a.patient_id))
+  where id = p_id;
+  return _appt_json(p_id, uid);
+end $$;
+
 create or replace function public.rate_appointment(p_id bigint, p_rating int, p_comment text default '') returns jsonb
 language plpgsql security definer set search_path = public as $$
 declare uid uuid := _uid(); a appointments;
@@ -777,6 +879,67 @@ begin
     values (c.id, uid, nm, other, p_kind, p_data);
   return jsonb_build_object('ok', true);
 end $$;
+
+-- The call that is ringing for me right now (used when the app is opened from an alert).
+create or replace function public.pending_call() returns jsonb
+language plpgsql stable security definer set search_path = public as $$
+declare uid uuid := _uid(); o call_signals;
+begin
+  select * into o from call_signals s where s.recipient_id = uid and s.kind = 'offer' and s.created_at > now() - interval '60 seconds'
+    and not exists (select 1 from call_signals x where x.conversation_id = s.conversation_id and x.id > s.id
+                    and x.kind in ('answer','end','decline','busy'))
+    order by s.id desc limit 1;
+  if not found then return null; end if;
+  return jsonb_build_object('conversation_id', o.conversation_id, 'from', o.sender_id, 'from_name', o.sender_name, 'data', o.data,
+    'age', extract(epoch from now() - o.created_at)::int,
+    'ice', (select coalesce(jsonb_agg(x.data order by x.id), '[]'::jsonb) from call_signals x
+            where x.conversation_id = o.conversation_id and x.sender_id = o.sender_id and x.kind = 'ice' and x.id > o.id));
+end $$;
+
+-- Remember this phone/browser so calls can ring on it. Only real browser alert services are accepted.
+create or replace function public.save_push(p_endpoint text, p_p256dh text, p_auth text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare uid uuid := _uid();
+begin
+  if p_endpoint is null or char_length(p_endpoint) > 1000 or char_length(p_p256dh) > 200 or char_length(p_auth) > 100
+     or p_endpoint !~ '^https://(fcm[.]googleapis[.]com|([a-z0-9-]+[.])+push[.]services[.]mozilla[.]com|([a-z0-9-]+[.])*push[.]apple[.]com|([a-z0-9-]+[.])+notify[.]windows[.]com)/' then
+    perform app_fail(400, 'This browser cannot receive alerts.');
+  end if;
+  insert into push_subs (endpoint, user_id, p256dh, auth) values (p_endpoint, uid, p_p256dh, p_auth)
+    on conflict (endpoint) do update set user_id = uid, p256dh = excluded.p256dh, auth = excluded.auth, created_at = now();
+  delete from push_subs where user_id = uid
+    and endpoint not in (select s.endpoint from push_subs s where s.user_id = uid order by s.created_at desc limit 5);
+  return jsonb_build_object('ok', true);
+end $$;
+create or replace function public.delete_push(p_endpoint text) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare uid uuid := _uid();
+begin
+  delete from push_subs where endpoint = p_endpoint and user_id = uid;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- ---------- exercise videos (private storage: only the doctor and that patient can watch) ----------
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+  values ('exercise-videos', 'exercise-videos', false, 47185920, array['video/mp4','video/webm','video/quicktime'])
+  on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
+create or replace function public.can_add_video(p_name text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select split_part(p_name, '/', 1) = auth.uid()::text
+    and exists (select 1 from profiles where id = auth.uid() and role = 'doctor') $$;
+create or replace function public.can_see_video(p_name text) returns boolean
+language sql stable security definer set search_path = public as $$
+  select split_part(p_name, '/', 1) = auth.uid()::text
+    or exists (select 1 from exercises e where e.video_path = p_name and e.active and e.patient_id = auth.uid()) $$;
+drop policy if exists exercise_video_add on storage.objects;
+create policy exercise_video_add on storage.objects for insert to authenticated
+  with check (bucket_id = 'exercise-videos' and public.can_add_video(name));
+drop policy if exists exercise_video_see on storage.objects;
+create policy exercise_video_see on storage.objects for select to authenticated
+  using (bucket_id = 'exercise-videos' and public.can_see_video(name));
+drop policy if exists exercise_video_delete on storage.objects;
+create policy exercise_video_delete on storage.objects for delete to authenticated
+  using (bucket_id = 'exercise-videos' and public.can_add_video(name));
 
 -- ---------- owner (admin) panel ----------
 create or replace function public._admin() returns uuid language plpgsql stable security definer set search_path = public as $$
@@ -810,13 +973,13 @@ begin
     'upcoming', (select count(*) from appointments where status in ('requested','confirmed') and date >= today),
     'waiting_doctor', (select count(*) from appointments where status = 'requested' and date >= today),
     'stale_requests', (select count(*) from appointments where status = 'requested' and created_at < now() - interval '1 day' and date >= today),
-    'revenue_total', (select coalesce(sum(fee), 0) from appointments where pay_status = 'paid'),
-    'revenue_month', (select coalesce(sum(fee), 0) from appointments where pay_status = 'paid' and (paid_at at time zone _tz())::date >= month_start),
-    'revenue_today', (select coalesce(sum(fee), 0) from appointments where pay_status = 'paid' and (paid_at at time zone _tz())::date = today),
+    'revenue_total', (select coalesce(sum(paid_amount), 0) from appointments),
+    'revenue_month', (select coalesce(sum(paid_amount), 0) from appointments where (paid_at at time zone _tz())::date >= month_start),
+    'revenue_today', (select coalesce(sum(paid_amount), 0) from appointments where (paid_at at time zone _tz())::date = today),
     'payments_waiting', (select count(*) from appointments where pay_status = 'claimed'),
     'payments_stuck', (select count(*) from appointments where pay_status = 'claimed' and updated_at < now() - interval '2 days'),
     'unpaid_completed', (select count(*) from appointments where status = 'completed' and pay_status = 'unpaid'),
-    'unpaid_amount', (select coalesce(sum(fee), 0) from appointments where status = 'completed' and pay_status = 'unpaid'),
+    'unpaid_amount', (select coalesce(sum(fee - paid_amount), 0) from appointments where status = 'completed' and pay_status = 'unpaid'),
     'commission_per_visit', (select commission from app_settings where id = 1),
     'commission_due', (select coalesce(sum(commission), 0) from appointments where pay_status = 'paid' and not commission_settled),
     'commission_received', (select coalesce(sum(commission), 0) from appointments where commission_settled),
@@ -827,7 +990,7 @@ begin
     'last_14_days', (select jsonb_agg(jsonb_build_object('date', d,
         'booked', (select count(*) from appointments a where (a.created_at at time zone _tz())::date = d),
         'completed', (select count(*) from appointments a where a.date = d and a.status = 'completed'),
-        'revenue', (select coalesce(sum(fee), 0) from appointments a where a.pay_status = 'paid' and (a.paid_at at time zone _tz())::date = d))
+        'revenue', (select coalesce(sum(paid_amount), 0) from appointments a where (a.paid_at at time zone _tz())::date = d))
         order by d) from generate_series(today - 13, today, interval '1 day') g(d0) cross join lateral (select g.d0::date d) x));
 end $$;
 
@@ -836,14 +999,14 @@ language plpgsql stable security definer set search_path = public as $$
 declare aid uuid := _admin();
 begin
   return (select coalesce(jsonb_agg(x order by x.created_at desc), '[]'::jsonb) from (
-    select u.id, u.name, u.phone, u.email, u.created_at, d.specialty, d.clinic_name, d.city, d.fee, d.accepting,
+    select u.id, u.name, u.phone, u.email, u.created_at, d.specialty, d.clinic_name, d.city, d.fee, d.home_fee, d.accepting,
       d.home_visit, d.upi_id <> '' as has_upi, d.lat is not null as has_location,
       (select count(distinct patient_id) from appointments a where a.doctor_id = u.id) as patients,
       (select count(*) from appointments a where a.doctor_id = u.id) as bookings,
       (select count(*) from appointments a where a.doctor_id = u.id and a.status = 'completed') as completed,
       (select count(*) from appointments a where a.doctor_id = u.id and a.status = 'requested' and a.date >= (now() at time zone _tz())::date) as waiting,
       (select count(*) from appointments a where a.doctor_id = u.id and a.status in ('declined','cancelled')) as cancelled,
-      (select coalesce(sum(fee), 0) from appointments a where a.doctor_id = u.id and a.pay_status = 'paid') as revenue,
+      (select coalesce(sum(paid_amount), 0) from appointments a where a.doctor_id = u.id) as revenue,
       (select coalesce(sum(commission), 0) from appointments a where a.doctor_id = u.id and a.pay_status = 'paid' and not a.commission_settled) as commission_due,
       (select round(avg(rating)::numeric, 1) from reviews r where r.doctor_id = u.id) as rating,
       (select count(*) from reviews r where r.doctor_id = u.id) as reviews
@@ -859,7 +1022,7 @@ begin
       (select count(*) from appointments a where a.patient_id = u.id) as bookings,
       (select count(*) from appointments a where a.patient_id = u.id and a.status = 'completed') as completed,
       (select max(date) from appointments a where a.patient_id = u.id) as last_visit,
-      (select coalesce(sum(fee), 0) from appointments a where a.patient_id = u.id and a.pay_status = 'paid') as paid
+      (select coalesce(sum(paid_amount), 0) from appointments a where a.patient_id = u.id) as paid
     from profiles u join patient_profiles p on p.user_id = u.id) x);
 end $$;
 
@@ -869,7 +1032,7 @@ language plpgsql stable security definer set search_path = public as $$
 declare aid uuid := _admin();
 begin
   return (select coalesce(jsonb_agg(x order by x.date desc, x.time desc), '[]'::jsonb) from (
-    select a.id, a.date, a.time, a.status, a.visit_type, a.reason, a.doctor_note, a.fee, a.pay_status, a.pay_method,
+    select a.id, a.date, a.time, a.status, a.visit_type, a.reason, a.doctor_note, a.fee, a.paid_amount, a.bill, a.visit_address, a.visit_lat, a.visit_lng, a.pay_status, a.pay_method,
       a.pay_ref, a.paid_at, a.commission, a.commission_settled, a.created_at, a.updated_at,
       a.doctor_id, du.name as doctor_name, du.phone as doctor_phone, d.clinic_name, d.city,
       a.patient_id, pu.name as patient_name, pu.phone as patient_phone,
@@ -898,7 +1061,7 @@ language plpgsql security definer set search_path = public as $$
 declare aid uuid := _admin();
 begin
   if p_status not in ('unpaid','paid') then perform app_fail(400, 'Payment status is not valid.'); end if;
-  update appointments set pay_status = p_status,
+  update appointments set pay_status = p_status, paid_amount = case when p_status = 'paid' then fee else 0 end,
     pay_method = case when p_status = 'paid' then coalesce(nullif(pay_method, ''), 'upi') else '' end,
     paid_at = case when p_status = 'paid' then coalesce(paid_at, now()) else null end,
     pay_ref = case when p_status = 'paid' then pay_ref else '' end, updated_at = now()
@@ -941,4 +1104,4 @@ end $$;
 revoke execute on function public.app_fail(int, text), public._role(uuid), public._has_relation(uuid, uuid),
   public._appt_json(bigint, uuid), public._my_conv(bigint, uuid), public._ex_json(public.exercises),
   public._doctor_json(public.doctor_profiles, text, float8, float8),
-  public.handle_new_user() from public, anon, authenticated;
+  public.handle_new_user(), public._clean_items(jsonb, boolean) from public, anon, authenticated;
