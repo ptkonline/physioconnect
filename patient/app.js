@@ -1,9 +1,11 @@
 import {
   $, $$, esc, api, toast, localDate, addDays, fmtDate, fmtTime, WEEKDAYS, initials, km, statusBadge, empty,
   mapsLink, onEvent, connectEvents, startRouter, formData, busy, getLocation, makeMap, pickLocation, modal,
-  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet,
+  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf,
 } from '../shared/core.js';
 import { initCalls } from '../shared/call.js';
+import { videoTile, wireVideos } from '../shared/video.js';
+import { showBill } from '../shared/bill.js';
 
 const root = document.getElementById('app');
 let me = null;
@@ -58,7 +60,7 @@ function shell() {
   const refreshVisits = async () => {
     const list = await api('/appointments').catch(() => null);
     if (!list) return;
-    for (const a of list) known.set(a.id, { status: a.status, pay_status: a.pay_status });
+    for (const a of list) known.set(a.id, { status: a.status, pay_status: a.pay_status, bill: a.bill?.made_at });
     const n = list.filter(needsPay).length;
     payDot.textContent = n; payDot.classList.toggle('hidden', !n);
   };
@@ -69,12 +71,14 @@ function shell() {
       if (old && old.status !== a.status && ['confirmed', 'declined', 'completed'].includes(a.status)) {
         const msg = { confirmed: '✅ confirmed your visit', declined: 'could not take your visit', completed: 'marked your visit completed' }[a.status];
         toast(`${a.doctor_name} ${msg} (${fmtDate(a.date)} ${fmtTime(a.time)})`);
+      } else if (old && a.bill && old.bill !== a.bill.made_at) {
+        toast(`🧾 ${a.doctor_name} sent your bill: ${rupees(a.bill.total)}. See My visits.`);
       } else if (old && old.pay_status !== a.pay_status && a.pay_status === 'paid') {
-        toast(`✓ ${a.doctor_name} received your payment of ${rupees(a.fee)}`);
+        toast(`✓ ${a.doctor_name} received your payment of ${rupees(a.paid_amount || a.fee)}`);
       } else if (old && old.pay_status === 'claimed' && a.pay_status === 'unpaid') {
         toast(`${a.doctor_name} could not find your payment. Please check and pay again.`, true);
       }
-      known.set(a.id, { status: a.status, pay_status: a.pay_status });
+      known.set(a.id, { status: a.status, pay_status: a.pay_status, bill: a.bill?.made_at });
       refreshVisits();
     }
     if (type === 'exercise' && !a.log && a.patient_id != null) toast('🏃 Your exercise plan was updated');
@@ -138,7 +142,7 @@ async function home(view) {
     <div class="hello"><div><div class="muted small">Namaste 🙏</div><h1>Hi ${esc(first)}</h1></div>
       <button class="loc-pill" data-loc>📍 <span class="ellipsis">${coords ? esc(me.profile.city || 'Near me') : 'Set location'}</span> ▾</button></div>
     <a class="search-fake" href="#/find">🔍 <span>Search doctor, clinic or problem</span></a>
-    ${toPay.length ? `<a class="card notice tap" href="#/appointments">💳 <b>${toPay.length} visit${toPay.length > 1 ? 's' : ''} to pay</b> · ${rupees(toPay.reduce((s, a) => s + a.fee, 0))}. Tap to pay by UPI →</a>` : ''}
+    ${toPay.length ? `<a class="card notice tap" href="#/appointments">💳 <b>${toPay.length} visit${toPay.length > 1 ? 's' : ''} to pay</b> · ${rupees(toPay.reduce((s, a) => s + dueOf(a), 0))}. Tap to pay by UPI →</a>` : ''}
     ${next ? `<div class="section-title">Your next visit</div>
       <a class="card next-visit tap" href="#/appointments">
         <div class="between"><b>${esc(fmtDate(next.date))}, ${fmtTime(next.time)}</b>${statusBadge(next.status)}</div>
@@ -168,7 +172,7 @@ function doctorCard(d) {
       <div class="between"><div class="row-title ellipsis">${esc(d.name)}</div><b class="fee">${rupees(d.fee)}</b></div>
       <div class="small muted ellipsis">${esc(d.specialty)}${d.experience_years ? ` · ${d.experience_years} yrs exp` : ''}</div>
       <div class="small ellipsis">${esc(d.clinic_name || 'Clinic')}${d.city ? ', ' + esc(d.city) : ''}</div>
-      <div class="flex tags">${ratingLine(d)}${d.distance_km != null ? `<span class="tag">📍 ${km(d.distance_km)}</span>` : ''}${d.home_visit ? '<span class="tag">🏠 Home visit</span>' : ''}</div>
+      <div class="flex tags">${ratingLine(d)}${d.distance_km != null ? `<span class="tag">📍 ${km(d.distance_km)}</span>` : ''}${d.home_visit ? `<span class="tag">🏠 Home ${rupees(d.home_fee || d.fee)}</span>` : ''}</div>
     </div>
   </a>`;
 }
@@ -248,6 +252,8 @@ async function doctorPage(view, params) {
   const d = await api(`/doctors/${encodeURIComponent(params.id)}${qs}`);
   const hours = Object.fromEntries(d.hours.map((h) => [h.weekday, h]));
   const reviews = d.reviews_list || [];
+  // the address of the last home visit is filled in again to save typing
+  const lastHome = d.home_visit ? (await api('/appointments').catch(() => [])).filter((a) => a.visit_address).sort((a, b) => b.id - a.id)[0] : null;
   view.innerHTML = `
     <a href="#/" class="small">← Back</a>
     <div class="card doc-hero" style="margin-top:.5rem">
@@ -257,9 +263,9 @@ async function doctorPage(view, params) {
           <div style="margin-top:.25rem">${ratingLine(d)}</div></div></div>
       <div class="facts">
         <div><b>${d.experience_years || '–'}</b><span>Years exp.</span></div>
-        <div><b>${rupees(d.fee)}</b><span>Per visit</span></div>
+        <div><b>${rupees(d.fee)}</b><span>At clinic</span></div>
         <div><b>${d.distance_km != null ? km(d.distance_km) : '–'}</b><span>Away</span></div>
-        <div><b>${d.home_visit ? 'Yes' : 'No'}</b><span>Home visit</span></div>
+        <div><b>${d.home_visit ? rupees(d.home_fee || d.fee) : 'No'}</b><span>Home visit</span></div>
       </div>
       <div class="flex" style="margin-top:.9rem">
         <button class="btn ghost grow" data-msg>💬 Chat</button>
@@ -275,8 +281,16 @@ async function doctorPage(view, params) {
       <form data-form class="hidden">
         <div class="step-label">3. Where?</div>
         <div class="choice-row">
-          <label class="choice"><input type="radio" name="visit_type" value="clinic" checked><span>🏥<b>At clinic</b><small>${esc(d.clinic_name || 'Clinic')}</small></span></label>
-          ${d.home_visit ? `<label class="choice"><input type="radio" name="visit_type" value="home"><span>🏠<b>At my home</b><small>Doctor comes to you</small></span></label>` : ''}
+          <label class="choice"><input type="radio" name="visit_type" value="clinic" checked><span>🏥<b>At clinic · ${rupees(d.fee)}</b><small>${esc(d.clinic_name || 'Clinic')}</small></span></label>
+          ${d.home_visit ? `<label class="choice"><input type="radio" name="visit_type" value="home"><span>🏠<b>At my home · ${rupees(d.home_fee || d.fee)}</b><small>Doctor comes to you</small></span></label>` : ''}
+        </div>
+        <div class="home-box hidden" data-homebox>
+          <label>📍 Your home location</label>
+          <div class="small" data-locstate></div>
+          <div class="flex" style="margin-top:.5rem"><button type="button" class="btn sm" data-hgps>📍 Use my current location</button><button type="button" class="btn ghost sm" data-hmap>🗺️ Choose on map</button></div>
+          <label for="haddr">Full address (house no, street, area, landmark)</label>
+          <textarea id="haddr" name="address" maxlength="400" placeholder="e.g. H-42, 2nd floor, Sector 18, near metro station, Noida">${esc(lastHome?.visit_address || '')}</textarea>
+          <p class="tiny muted" style="margin:.3rem 0 0">Only this doctor sees your address.</p>
         </div>
         <label for="reason">Tell the doctor your problem (optional)</label>
         <textarea id="reason" name="reason" maxlength="500" placeholder="e.g. Lower back pain for 2 weeks">${esc(me.profile?.problem || '')}</textarea>
@@ -287,6 +301,7 @@ async function doctorPage(view, params) {
       </form>
     </div>
     ${d.bio ? `<div class="card"><h2>About</h2><p style="white-space:pre-wrap">${esc(d.bio)}</p></div>` : ''}
+    ${d.services?.length ? `<div class="card"><h2>Services & prices</h2>${d.services.map((s) => `<div class="between small" style="padding:.3rem 0"><span>${esc(s.name)}</span><b>${rupees(s.price)}</b></div>`).join('')}</div>` : ''}
     <div class="card"><h2>Clinic</h2>
       <p><b>${esc(d.clinic_name || 'Not added yet')}</b><br><span class="muted">${esc([d.address, d.city].filter(Boolean).join(', '))}</span></p>
       ${d.lat != null ? '<div class="map sm" data-map></div>' : ''}
@@ -321,7 +336,8 @@ async function doctorPage(view, params) {
   const summary = () => {
     const vt = form.querySelector('input[name=visit_type]:checked')?.value || 'clinic';
     $('[data-summary]', form).innerHTML = `<div class="between"><span>📅 ${esc(fmtDate(date))}, ${time ? fmtTime(time) : ''}</span><span>${vt === 'home' ? '🏠 Home' : '🏥 Clinic'}</span></div>
-      <div class="between"><span>Visit fee</span><b>${rupees(d.fee)}</b></div>`;
+      <div class="between"><span>Visit fee</span><b>${rupees(vt === 'home' ? d.home_fee || d.fee : d.fee)}</b></div>`;
+    $('[data-homebox]', form).classList.toggle('hidden', vt !== 'home');
   };
   async function loadSlots() {
     $$('[data-date]', datesEl).forEach((b) => b.classList.toggle('on', b.dataset.date === date));
@@ -344,14 +360,33 @@ async function doctorPage(view, params) {
     summary();
     form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   };
-  form.onchange = summary;
+  // Home visit: ask for the location straight away, with the full address
+  let homeAt = null, asked = false;
+  const showHome = (msg = '', bad = false) => {
+    $('[data-locstate]', form).innerHTML = homeAt ? `✅ <b>Location added</b> · <a target="_blank" rel="noopener" href="https://www.google.com/maps?q=${homeAt.lat},${homeAt.lng}">see on map</a>`
+      : `<span class="${bad ? 'warn-text' : ''}">${esc(msg || 'Add your location so the doctor can find you.')}</span>`;
+  };
+  const useGps = async () => {
+    if (!homeAt) showHome('Getting your location… please allow it if your phone asks.');
+    try { homeAt = await getLocation(); showHome(); } catch (e) { showHome(e.message, true); }
+  };
+  showHome();
+  $('[data-hgps]', form).onclick = (e) => busy(e.currentTarget, useGps);
+  $('[data-hmap]', form).onclick = async () => { const p = await pickLocation(homeAt || coords, 'Your home location'); if (p) { homeAt = p; showHome(); } };
+  form.onchange = (e) => {
+    summary();
+    if (e.target.name === 'visit_type' && e.target.value === 'home' && !homeAt && !asked) { asked = true; useGps(); }
+  };
   form.onsubmit = async (e) => {
     e.preventDefault();
     const err = $('.form-error', form); err.textContent = '';
     if (!time) { err.textContent = 'Please choose a time.'; return; }
+    const home = form.querySelector('input[name=visit_type]:checked')?.value === 'home';
+    if (home && !homeAt) { err.textContent = 'Please add your home location first.'; $('[data-homebox]', form).scrollIntoView({ behavior: 'smooth', block: 'center' }); return; }
+    if (home && form.address.value.trim().length < 8) { err.textContent = 'Please write your full home address.'; form.address.focus(); return; }
     try {
-      const a = await busy($('button[type=submit]', form), () => api('/appointments', { method: 'POST', body: { doctor_id: d.id, date, time, ...formData(form) } }));
-      known.set(a.id, { status: a.status, pay_status: a.pay_status });
+      const a = await busy($('button[type=submit]', form), () => api('/appointments', { method: 'POST', body: { doctor_id: d.id, date, time, ...formData(form), ...(home ? homeAt : { address: '' }) } }));
+      known.set(a.id, { status: a.status, pay_status: a.pay_status, bill: a.bill?.made_at });
       location.hash = `#/booked/${a.id}`;
     } catch (ex) { err.textContent = ex.message; if (ex.status === 409) loadSlots(); }
   };
@@ -369,6 +404,7 @@ async function booked(view, params) {
     <div class="card left">
       <div class="between"><b>${esc(fmtDate(a.date))}, ${fmtTime(a.time)}</b>${statusBadge(a.status)}</div>
       <div class="small muted" style="margin-top:.3rem">${a.visit_type === 'home' ? '🏠 Home visit' : '🏥 ' + esc(a.clinic_name || 'Clinic')} · ${rupees(a.fee)}</div>
+      ${a.visit_address ? `<div class="small" style="margin-top:.3rem">📍 ${esc(a.visit_address)}</div>` : ''}
       ${tracker(a.status)}
     </div>
     <a class="btn block big" href="#/appointments">See my visits</a>
@@ -405,17 +441,18 @@ async function appointments(view) {
     b.onclick = () => {
       const a = byId[b.dataset.pay];
       showUpiSheet({
-        title: `Pay ${a.doctor_name}`, upi_id: a.upi_id, upi_name: a.upi_name || a.doctor_name, amount: a.fee,
+        title: `Pay ${a.doctor_name}`, upi_id: a.upi_id, upi_name: a.upi_name || a.doctor_name, amount: dueOf(a),
         note: `PhysioConnect visit ${a.id}`, sub: `${fmtDate(a.date)}, ${fmtTime(a.time)} · money goes directly to the doctor`,
         onPaid: async (ref) => {
           await api(`/appointments/${a.id}/pay`, { method: 'POST', body: { ref } });
-          known.set(a.id, { status: a.status, pay_status: 'claimed' });
+          known.set(a.id, { status: a.status, pay_status: 'claimed', bill: a.bill?.made_at });
           toast('Thank you! The doctor will confirm the payment.');
           appointments(view);
         },
       });
     };
   });
+  $$('[data-bill]', view).forEach((b) => { b.onclick = () => showBill(byId[b.dataset.bill]); });
   $$('[data-rate]', view).forEach((b) => { b.onclick = () => rateVisit(byId[b.dataset.rate], () => appointments(view)); });
   return onEvent((t) => { if (t === 'appointment' && view.isConnected) appointments(view); });
 }
@@ -429,11 +466,13 @@ function visitCard(a) {
         <div class="small muted ellipsis">${a.visit_type === 'home' ? '🏠 Home visit' : '🏥 ' + esc(a.clinic_name || 'Clinic')}${a.address && a.visit_type === 'clinic' ? ', ' + esc(a.address) : ''}</div></div>
       <div class="right"><b>${rupees(a.fee)}</b>${payBadge(a)}</div></div>
     ${tracker(a.status)}
+    ${a.visit_address ? `<div class="small muted">📍 ${esc(a.visit_address)}</div>` : ''}
     ${a.reason ? `<div class="small muted">Problem: ${esc(a.reason)}</div>` : ''}
     ${a.doctor_note ? `<div class="small card notice tight" style="margin:.5rem 0 0">📝 Doctor's note: ${esc(a.doctor_note)}</div>` : ''}
     ${a.review ? `<div class="small" style="margin-top:.4rem">Your rating: ${stars(a.review.rating)}</div>` : ''}
     <div class="flex" style="margin-top:.7rem">
-      ${canPay ? `<button class="btn sm" data-pay="${a.id}">💳 Pay ${rupees(a.fee)}</button>` : ''}
+      ${canPay ? `<button class="btn sm" data-pay="${a.id}">💳 Pay ${rupees(dueOf(a))}</button>` : ''}
+      ${a.bill ? `<button class="btn ghost sm" data-bill="${a.id}">🧾 See bill</button>` : ''}
       ${a.status === 'completed' && !a.review ? `<button class="btn sm ok" data-rate="${a.id}">★ Rate visit</button>` : ''}
       <button class="btn ghost sm" data-chat="${a.doctor_id}">💬 Chat</button>
       ${a.lat != null && a.visit_type === 'clinic' && a.status === 'confirmed' ? `<a class="btn ghost sm" target="_blank" rel="noopener" href="${mapsLink(a.lat, a.lng)}">🧭 Directions</a>` : ''}
@@ -476,15 +515,16 @@ async function exercises(view) {
   view.innerHTML = `<h1>My exercises</h1>
     ${list.length ? `<div class="card progress-card"><div class="between"><b>${left ? `${left} left for today` : 'All done for today! 🎉'}</b><span>${pct}%</span></div>
       <div class="bar"><span style="width:${pct}%"></span></div><div class="tiny muted">Tick each exercise after you do it. Your doctor sees your progress.</div></div>
-    <div class="list">${list.map((e) => `
+    <div class="list">${list.map((e) => `<div class="ex-item">
       <label class="row ${e.done_today ? 'ex-done' : ''}" style="margin:0;font-weight:400;cursor:pointer">
         <input type="checkbox" class="checkbox-big" data-ex="${e.id}" ${e.done_today ? 'checked' : ''} aria-label="Done today">
         <div class="grow"><div class="row-title">${esc(e.title)}</div>
           ${e.sets_reps ? `<div class="small"><b>${esc(e.sets_reps)}</b></div>` : ''}
           ${e.instructions ? `<div class="small muted" style="white-space:pre-wrap">${esc(e.instructions)}</div>` : ''}
           <div class="tiny muted">By ${esc(e.doctor_name)} · done ${e.done_last7}/7 days</div></div>
-      </label>`).join('')}</div>`
+      </label>${videoTile(e)}</div>`).join('')}</div>`
     : `<div class="card">${empty('🏃', 'No exercises yet. Your doctor will add them after your visit.')}</div>`}`;
+  wireVideos(view, list);
   $$('[data-ex]', view).forEach((cb) => {
     cb.onchange = async () => {
       try { await api(`/exercises/${cb.dataset.ex}/done`, { method: 'POST', body: { done: cb.checked } }); exercises(view); } catch (e) { cb.checked = !cb.checked; toast(e.message, true); }
@@ -521,6 +561,7 @@ async function profile(view) {
     <details class="card"><summary><b>❓ Help</b></summary>
       <p class="small"><b>How do I book?</b> Home → pick a problem or doctor → choose day and time → Confirm.</p>
       <p class="small"><b>How do I pay?</b> After the doctor confirms, open My visits → Pay. Scan the QR or tap "Pay with UPI app". Money goes straight to the doctor.</p>
+      <p class="small"><b>Bill?</b> When the doctor sends a bill, open My visits → See bill → Print / Save as PDF.</p>
       <p class="small"><b>Video call?</b> Open Chat with your doctor and tap 🎥 (or 📞 for voice).</p>
     </details>
     <button class="btn danger block" data-logout>Log out</button>`;

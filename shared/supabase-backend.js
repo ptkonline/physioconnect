@@ -84,7 +84,15 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
     }
     return rpc('get_me');
   }
-  if (is('POST', /^\/auth\/logout$/)) { await sb.auth.signOut(); return { ok: true }; }
+  if (is('POST', /^\/auth\/logout$/)) {
+    try { // this phone must not ring for this account any more
+      const reg = await navigator.serviceWorker?.getRegistration();
+      const sub = await reg?.pushManager?.getSubscription();
+      if (sub) { await sb.rpc('delete_push', { p_endpoint: sub.endpoint }); await sub.unsubscribe(); }
+    } catch { /* log out anyway */ }
+    await sb.auth.signOut();
+    return { ok: true };
+  }
 
   await signedIn();
 
@@ -130,6 +138,7 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
     return rpc('book_appointment', {
       p_doctor: String(body.doctor_id), p_date: body.date, p_time: body.time,
       p_visit_type: body.visit_type || 'clinic', p_reason: body.reason || '',
+      p_address: body.address || '', p_lat: num(body.lat), p_lng: num(body.lng),
     });
   }
   if (is('POST', /^\/appointments\/\d+\/status$/)) {
@@ -139,11 +148,20 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
   if (is('POST', /^\/appointments\/\d+\/payment$/)) {
     return rpc('confirm_payment', { p_id: Number(id()), p_received: !!body.received, p_method: body.method || null });
   }
+  if (is('POST', /^\/appointments\/\d+\/bill$/)) return rpc('save_bill', { p_id: Number(id()), p_items: body.items });
   if (is('POST', /^\/appointments\/\d+\/review$/)) {
     return rpc('rate_appointment', { p_id: Number(id()), p_rating: Number(body.rating), p_comment: body.comment || '' });
   }
   if (is('POST', /^\/conversations\/\d+\/signal$/)) {
     return rpc('send_signal', { p_conv: Number(id()), p_kind: body.kind, p_data: body.data ?? null });
+  }
+
+  if (p === '/calls/pending') return rpc('pending_call');
+  if (p === '/push/save') return rpc('save_push', { p_endpoint: body.endpoint, p_p256dh: body.p256dh, p_auth: body.auth });
+  if (p === '/push/key' || p === '/push/ring') {
+    const { data, error } = await sb.functions.invoke('call-push', { body: p === '/push/key' ? { action: 'key' } : { conversation_id: Number(body.conversation_id) } });
+    if (error) throw fail('Alert service is not available.', 503);
+    return data;
   }
 
   // messaging
@@ -167,9 +185,28 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
     return rpc('add_exercise', {
       p_patient: String(body.patient_id), p_title: body.title || '',
       p_instructions: body.instructions || '', p_sets_reps: body.sets_reps || '',
+      p_video_path: body.video_path || '', p_video_url: body.video_url || '',
     });
   }
-  if (is('DELETE', /^\/exercises\/\d+$/)) return rpc('remove_exercise', { p_id: Number(id()) });
+  if (is('DELETE', /^\/exercises\/\d+$/)) {
+    const r = await rpc('remove_exercise', { p_id: Number(id()) });
+    if (r.video_path) await sb.storage.from('exercise-videos').remove([r.video_path]).catch(() => {});
+    return r;
+  }
+  if (is('POST', /^\/exercise-video$/)) {
+    const { user } = await signedIn();
+    const type = body.blob.type.split(';')[0];
+    const path = `${user.id}/${crypto.randomUUID()}.${{ 'video/webm': 'webm', 'video/quicktime': 'mov' }[type] || 'mp4'}`;
+    const { error } = await sb.storage.from('exercise-videos').upload(path, body.blob, { contentType: type, cacheControl: '31536000' });
+    if (error) throw fail('Video could not be uploaded: ' + error.message);
+    return { path };
+  }
+  if (is('DELETE', /^\/exercise-video$/)) { await sb.storage.from('exercise-videos').remove([body.path]); return { ok: true }; }
+  if (is('GET', /^\/exercise-video$/)) {
+    const { data, error } = await sb.storage.from('exercise-videos').createSignedUrl(q.get('path'), 3600);
+    if (error) throw fail('Video is not available.');
+    return { url: data.signedUrl };
+  }
   if (is('POST', /^\/exercises\/\d+\/done$/)) return rpc('set_exercise_done', { p_id: Number(id()), p_done: !!body.done });
 
   throw fail('Not found.', 404);
@@ -201,7 +238,7 @@ export async function sbConnectEvents(emit) {
   for (const h of handlers) ch = ch.on('postgres_changes', { event: h.event, schema: 'public', table: h.table }, h.fn);
   ch = ch.on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'call_signals', filter: `recipient_id=eq.${uid}` },
     ({ new: s }) => {
-      if (!s?.id || Date.now() - new Date(s.created_at).getTime() > 60000) return;
+      if (!s?.id) return; // only new rows arrive here, so no clock check (phone clocks can be wrong)
       emit('signal', { conversation_id: s.conversation_id, from: s.sender_id, from_name: s.sender_name, kind: s.kind, data: s.data });
     });
   ch.subscribe((status) => {

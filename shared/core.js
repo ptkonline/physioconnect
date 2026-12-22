@@ -81,7 +81,9 @@ export const STATUS = { requested: 'Waiting for doctor', confirmed: 'Confirmed',
 export const statusBadge = (s) => `<span class="badge st-${esc(s)}">${esc(STATUS[s] || s)}</span>`;
 export const PAY = { unpaid: 'Not paid', claimed: 'Payment sent – checking', paid: 'Paid' };
 export const payBadge = (a) => (a.status === 'declined' || (a.status === 'cancelled' && a.pay_status === 'unpaid') ? ''
-  : `<span class="badge pay-${esc(a.pay_status)}">${a.pay_status === 'paid' ? '✓ ' : '₹ '}${esc(PAY[a.pay_status] || a.pay_status)}</span>`);
+  : `<span class="badge pay-${esc(a.pay_status)}">${a.pay_status === 'paid' ? '✓ ' : '₹ '}${a.pay_status === 'unpaid' && a.paid_amount ? `${rupees(dueOf(a))} left to pay` : esc(PAY[a.pay_status] || a.pay_status)}</span>`);
+/** What is still to be paid (a bill can add to an amount that was already paid). */
+export const dueOf = (a) => Math.max(0, a.fee - (a.paid_amount || 0));
 export const rupees = (n) => '₹' + Number(n || 0).toLocaleString('en-IN');
 
 /** Requested → Confirmed → Completed progress line (like a delivery tracker). */

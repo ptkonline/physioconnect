@@ -1,9 +1,10 @@
 // Voice & video calls between patient and doctor (WebRTC, peer to peer, free).
 // The app's normal live channel only carries the short setup messages ("signals").
-import { api, esc, initials, onEvent, toast } from './core.js';
+import { api, esc, initials, onEvent, toast, USE_SUPABASE } from './core.js';
+import { initPush, showCallAlert, clearCallAlert } from './push.js';
 
 const ICE = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
-const RING_TIMEOUT = 45000;
+const RING_TIMEOUT = 55000;
 
 let me = null;
 let active = null; // current call state
@@ -29,25 +30,39 @@ async function getMedia(video) {
   }
 }
 
+// Phones only allow sound after the first tap on the page, so the sound is unlocked on any tap.
+let audio = null;
+function sound() {
+  audio ??= new (window.AudioContext || window.webkitAudioContext)();
+  if (audio.state !== 'running') audio.resume().catch(() => {});
+  return audio;
+}
+document.addEventListener('pointerdown', () => { try { sound(); } catch { /* no sound */ } }, { passive: true });
+
 // ---------- ringtone (no audio files needed) ----------
 let ringer = null;
+function tone(ctx, freq, at, len, vol) {
+  const o = ctx.createOscillator(), g = ctx.createGain(), t = ctx.currentTime + at;
+  o.frequency.value = freq; o.connect(g); g.connect(ctx.destination);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + len);
+  o.start(t); o.stop(t + len + 0.05);
+}
 function ring(on, outgoing = false) {
-  if (ringer) { clearInterval(ringer.timer); ringer.ctx.close().catch(() => {}); ringer = null; }
-  if (!on) return;
-  try {
-    const ctx = new (window.AudioContext || window.webkitAudioContext)();
-    const beep = () => {
-      const o = ctx.createOscillator(), g = ctx.createGain();
-      o.frequency.value = outgoing ? 425 : 660; o.connect(g); g.connect(ctx.destination);
-      g.gain.setValueAtTime(0.0001, ctx.currentTime);
-      g.gain.exponentialRampToValueAtTime(0.15, ctx.currentTime + 0.03);
-      g.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + (outgoing ? 1 : 0.5));
-      o.start(); o.stop(ctx.currentTime + (outgoing ? 1.05 : 0.55));
-    };
-    beep();
-    ringer = { ctx, timer: setInterval(beep, outgoing ? 3000 : 1200) };
-  } catch { /* no sound */ }
-  if (!outgoing) navigator.vibrate?.([400, 200, 400]);
+  clearInterval(ringer); ringer = null;
+  if (!on) { navigator.vibrate?.(0); return; }
+  const once = () => {
+    if (!outgoing) navigator.vibrate?.([600, 250, 600]);
+    try {
+      const ctx = sound();
+      if (ctx.state !== 'running') return;
+      if (outgoing) tone(ctx, 425, 0, 1, 0.15);
+      else for (const at of [0, 0.2, 0.4, 0.6, 1, 1.2, 1.4, 1.6]) tone(ctx, at % 0.4 < 0.1 || at === 1 || at === 1.4 ? 880 : 660, at, 0.22, 0.5); // telephone bell
+    } catch { /* no sound */ }
+  };
+  once();
+  ringer = setInterval(once, outgoing ? 3000 : 2600);
 }
 
 // ---------- call screen ----------
@@ -84,7 +99,6 @@ function drawScreen(state) {
   if (spk) spk.onclick = (e) => { const v = el.querySelector('.remote'); v.muted = !v.muted; e.currentTarget.classList.toggle('off', v.muted); };
   return el;
 }
-const setStatus = (state, text) => { const s = state.el?.querySelector('[data-status]'); if (s) s.textContent = text; };
 
 async function flipCamera(state) {
   const old = state.stream?.getVideoTracks()[0];
@@ -100,12 +114,36 @@ async function flipCamera(state) {
   } catch { toast('Could not switch camera', true); }
 }
 
+const mmss = (from) => { const s = Math.max(0, Math.floor((Date.now() - from) / 1000)); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
+/** Shows "Ringing… 00:07" while waiting and "00:07" once talking. */
+function runClock(state, text) {
+  state.label = text;
+  state.clockFrom ??= Date.now();
+  const show = () => {
+    const s = (state.el || state.modal)?.querySelector('[data-status]');
+    if (s) s.textContent = `${state.label ? state.label + ' ' : ''}${mmss(state.clockFrom)}`;
+  };
+  clearInterval(state.tick);
+  state.tick = setInterval(show, 500);
+  show();
+}
 function startTimer(state) {
-  state.startedAt = Date.now();
-  state.tick = setInterval(() => {
-    const s = Math.floor((Date.now() - state.startedAt) / 1000);
-    setStatus(state, `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`);
-  }, 1000);
+  state.startedAt = state.clockFrom = Date.now();
+  runClock(state, '');
+}
+
+/** Makes the other phone ring through a notification, again and again until they answer. */
+function ringOtherPhone(state) {
+  if (!USE_SUPABASE) return;
+  const push = async () => {
+    if (active !== state || state.answered) { clearInterval(state.pushing); return; }
+    try {
+      const r = await api('/push/ring', { method: 'POST', body: { conversation_id: state.conv } });
+      if (r?.sent && active === state && !state.answered) state.label = 'Ringing…';
+    } catch { /* they may still see it in the open app */ }
+  };
+  push();
+  state.pushing = setInterval(push, 8000);
 }
 
 function makePeer(state) {
@@ -122,7 +160,8 @@ function makePeer(state) {
   pc.onconnectionstatechange = () => {
     const st = pc.connectionState;
     if (st === 'connected' && !state.startedAt) { ring(false); clearTimeout(state.timeout); startTimer(state); }
-    if (st === 'disconnected') setStatus(state, 'Reconnecting…');
+    if (st === 'connected' && state.startedAt) state.label = '';
+    if (st === 'disconnected') state.label = 'Reconnecting…';
     if (st === 'failed') { toast('Call could not connect. The network may be blocking calls – try Wi-Fi.', true); hangUp(true); }
   };
   return pc;
@@ -138,7 +177,8 @@ async function flushIce(state) {
 
 function cleanup(state) {
   ring(false);
-  clearTimeout(state.timeout); clearInterval(state.tick);
+  clearTimeout(state.timeout); clearInterval(state.tick); clearInterval(state.pushing);
+  clearCallAlert(state.conv).catch(() => {});
   state.stream?.getTracks().forEach((t) => t.stop());
   try { state.pc?.close(); } catch { /* ignore */ }
   state.el?.remove();
@@ -150,7 +190,11 @@ function cleanup(state) {
 export function hangUp(tell = true) {
   const state = active;
   if (!state) return;
-  if (tell) signal(state.conv, 'end').catch(() => {});
+  if (tell) {
+    const missed = state.outgoing && !state.answered && USE_SUPABASE;
+    signal(state.conv, 'end') // then turn the ringing alert into "Missed call"
+      .then(() => (missed ? api('/push/ring', { method: 'POST', body: { conversation_id: state.conv } }) : null)).catch(() => {});
+  }
   const secs = state.startedAt ? Math.round((Date.now() - state.startedAt) / 1000) : 0;
   cleanup(state);
   if (state.outgoing) {
@@ -171,7 +215,7 @@ export async function startCall(conv, otherName, kind = 'video') {
   if (active !== state) { state.stream.getTracks().forEach((t) => t.stop()); return; }
   drawScreen(state);
   state.el.querySelector('.local').srcObject = state.stream;
-  setStatus(state, 'Calling…');
+  runClock(state, 'Calling…');
   ring(true, true);
   const pc = makePeer(state);
   const offer = await pc.createOffer();
@@ -179,30 +223,31 @@ export async function startCall(conv, otherName, kind = 'video') {
   try {
     await signal(state.conv, 'offer', { sdp: offer.sdp, video: state.video });
   } catch (e) { toast(e.message, true); cleanup(state); return; }
+  ringOtherPhone(state);
   state.timeout = setTimeout(() => { if (active === state && !state.startedAt) { toast(`${otherName} did not answer`); hangUp(true); } }, RING_TIMEOUT);
 }
 
-function incoming(s) {
+function incoming(s, age = 0) {
+  if (active && !active.outgoing && active.conv === Number(s.conversation_id)) return; // already ringing here
   if (active) { signal(s.conversation_id, 'busy').catch(() => {}); return; }
-  const state = { conv: Number(s.conversation_id), otherName: s.from_name || 'Caller', video: !!s.data?.video, outgoing: false, offer: s.data, facing: 'user', pendingIce: [] };
+  const state = { conv: Number(s.conversation_id), otherName: s.from_name || 'Caller', video: !!s.data?.video, outgoing: false, offer: s.data, facing: 'user', pendingIce: s.ice || [], clockFrom: Date.now() - age * 1000 };
   active = state;
   const m = document.createElement('div');
   m.className = 'incoming';
   m.innerHTML = `<div class="avatar xl">${esc(initials(state.otherName))}</div>
     <div class="call-name">${esc(state.otherName)}</div>
-    <div class="call-status">Incoming ${state.video ? 'video' : 'voice'} call…</div>
+    <div class="call-status" data-status></div>
     <div class="call-actions"><button class="cbtn end" data-no>📞<span>Decline</span></button>
     <button class="cbtn accept" data-yes>${state.video ? '🎥' : '📞'}<span>Accept</span></button></div>`;
   document.body.append(m);
   state.modal = m;
+  runClock(state, `Incoming ${state.video ? 'video' : 'voice'} call…`);
   ring(true);
-  state.timeout = setTimeout(() => { if (active === state && !state.pc) cleanup(state); }, RING_TIMEOUT);
-  if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-    try { new Notification(`${state.otherName} is calling`, { body: 'Open PhysioConnect to answer', tag: 'call' }); } catch { /* ignore */ }
-  }
+  state.timeout = setTimeout(() => { if (active === state && !state.pc) { toast(`Missed call from ${state.otherName}`); cleanup(state); } }, Math.max(5000, RING_TIMEOUT - age * 1000));
+  if (document.hidden) showCallAlert(state.conv, state.otherName, state.video).catch(() => {});
   m.querySelector('[data-no]').onclick = () => { signal(state.conv, 'decline').catch(() => {}); cleanup(state); };
   m.querySelector('[data-yes]').onclick = async () => {
-    ring(false); clearTimeout(state.timeout);
+    ring(false); clearTimeout(state.timeout); clearCallAlert(state.conv).catch(() => {});
     const why = canCall();
     if (why) { toast(why, true); signal(state.conv, 'decline').catch(() => {}); cleanup(state); return; }
     try { state.stream = await getMedia(state.video); } catch (e) { toast(e.message, true); signal(state.conv, 'decline').catch(() => {}); cleanup(state); return; }
@@ -210,7 +255,7 @@ function incoming(s) {
     if (active !== state) { state.stream.getTracks().forEach((t) => t.stop()); return; }
     drawScreen(state);
     state.el.querySelector('.local').srcObject = state.stream;
-    setStatus(state, 'Connecting…');
+    runClock(state, 'Connecting…');
     const pending = state.pendingIce;
     const pc = makePeer(state);
     state.pendingIce = pending;
@@ -223,20 +268,28 @@ function incoming(s) {
   };
 }
 
+/** Is someone calling right now? Used when the app is opened from an alert or comes back to the screen. */
+async function checkPending() {
+  if (!USE_SUPABASE || active) return;
+  const c = await api('/calls/pending').catch(() => null);
+  if (c && !active) incoming(c, c.age || 0);
+}
+
 /** Call once after login: listens for incoming calls and call updates. */
 export function initCalls(user) {
   me = user;
-  if ('Notification' in window && Notification.permission === 'default' && window.isSecureContext) {
-    // ask once, quietly, so incoming calls can alert when the app is in the background
-    setTimeout(() => Notification.requestPermission().catch(() => {}), 4000);
-  }
+  initPush(checkPending).catch(() => {});
+  checkPending();
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkPending(); });
   onEvent(async (type, s) => {
+    if (type === 'reconnect') { checkPending(); return; }
     if (type !== 'signal' || !me || s.from === me.id) return;
     if (s.kind === 'offer') return incoming(s);
     const state = active;
     if (!state || state.conv !== Number(s.conversation_id)) return;
     if (s.kind === 'answer' && state.outgoing && state.pc && !state.pc.remoteDescription) {
-      setStatus(state, 'Connecting…');
+      state.answered = true; clearInterval(state.pushing); ring(false);
+      state.label = 'Connecting…';
       await state.pc.setRemoteDescription({ type: 'answer', sdp: s.data.sdp });
       await flushIce(state);
     } else if (s.kind === 'ice' && s.data) {

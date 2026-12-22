@@ -1,7 +1,7 @@
 // Owner (admin) panel: see everything happening in the app and fix problems.
 import {
   $, $$, esc, api, toast, localDate, fmtDate, fmtTime, initials, statusBadge, empty, payBadge, rupees,
-  startRouter, busy, modal, renderAuth, USE_SUPABASE,
+  startRouter, busy, modal, renderAuth, USE_SUPABASE, mapsLink,
 } from '../shared/core.js';
 import { SUPABASE_URL } from '../shared/config.js';
 
@@ -136,6 +136,8 @@ async function bookings(view) {
           <div>🩻 <b>${esc(a.doctor_name)}</b><br><a href="tel:${esc(a.doctor_phone)}">${esc(a.doctor_phone)}</a></div>
         </div>
         <div class="small muted" style="margin-top:.3rem">${a.visit_type === 'home' ? '🏠 Home visit' : '🏥 ' + esc(a.clinic_name || 'Clinic')}${a.city ? ', ' + esc(a.city) : ''} · ${rupees(a.fee)}${a.commission ? ` · commission ${rupees(a.commission)}${a.commission_settled ? ' ✓' : ''}` : ''}${a.rating ? ` · ★${a.rating}` : ''}</div>
+        ${a.visit_address ? `<div class="small">📍 ${esc(a.visit_address)}${a.visit_lat != null ? ` · <a target="_blank" rel="noopener" href="${mapsLink(a.visit_lat, a.visit_lng)}">Map</a>` : ''}</div>` : ''}
+        ${a.bill ? `<div class="small">🧾 Bill ${esc(a.bill.no)}: ${rupees(a.bill.total)} · paid ${rupees(a.paid_amount)}</div>` : ''}
         ${a.reason ? `<div class="small">Problem: ${esc(a.reason)}</div>` : ''}
         ${a.pay_ref ? `<div class="tiny muted">UPI ref: ${esc(a.pay_ref)}</div>` : ''}
         <div class="tiny muted">Booked ${esc(new Date(a.created_at).toLocaleString('en-IN'))} · #${a.id}</div>

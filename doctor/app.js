@@ -1,9 +1,11 @@
 import {
   $, $$, esc, api, toast, localDate, fmtDate, fmtTime, WEEKDAYS, initials, statusBadge, empty,
   onEvent, connectEvents, startRouter, formData, busy, makeMap, pickLocation, modal,
-  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet,
+  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, mapsLink, USE_SUPABASE,
 } from '../shared/core.js';
 import { initCalls } from '../shared/call.js';
+import { cleanLink, prepareVideo, videoTile, wireVideos } from '../shared/video.js';
+import { checkLines, editBill, linesEditor, showBill } from '../shared/bill.js';
 
 const root = document.getElementById('app');
 let me = null;
@@ -54,7 +56,7 @@ function shell() {
       const old = known.get(a.id);
       if (!old && a.status === 'requested') toast(`🔔 New booking: ${a.patient_name}, ${fmtDate(a.date)} ${fmtTime(a.time)}`);
       else if (old && old.status !== a.status && a.status === 'cancelled') toast(`${a.patient_name} cancelled ${fmtDate(a.date)} ${fmtTime(a.time)}`);
-      else if (old && old.pay_status !== a.pay_status && a.pay_status === 'claimed') toast(`💰 ${a.patient_name} says they paid ${rupees(a.fee)}. Please check your bank app.`);
+      else if (old && old.pay_status !== a.pay_status && a.pay_status === 'claimed') toast(`💰 ${a.patient_name} says they paid ${rupees(dueOf(a))}. Please check your bank app.`);
       known.set(a.id, { status: a.status, pay_status: a.pay_status });
     }
     if (type === 'reconnect') refresh();
@@ -86,19 +88,23 @@ function apptCard(a, { showPatient = true } = {}) {
       <div class="right"><b>${rupees(a.fee)}</b>${payBadge(a)}</div></div>`
     : `<div class="between" style="margin-top:.3rem"><span></span><span class="flex"><b>${rupees(a.fee)}</b>${payBadge(a)}</span></div>`}
     <div class="small muted" style="margin-top:.3rem">${a.visit_type === 'home' ? '🏠 Home visit – go to patient' : '🏥 At clinic'}</div>
+    ${a.visit_type === 'home' && !['declined', 'cancelled'].includes(a.status) ? `<div class="addr"><b>📍 Patient's address</b><p>${esc(a.visit_address || 'Not given. Please ask in chat.')}</p>
+      ${a.visit_lat != null ? `<a class="btn sm" target="_blank" rel="noopener" href="${mapsLink(a.visit_lat, a.visit_lng)}">🧭 Open in Google Maps</a>` : ''}</div>` : ''}
     ${a.reason ? `<div class="small" style="margin-top:.3rem">Problem: ${esc(a.reason)}</div>` : ''}
     ${a.doctor_note ? `<div class="small muted" style="margin-top:.3rem">Your note: ${esc(a.doctor_note)}</div>` : ''}
     ${a.review ? `<div class="small" style="margin-top:.3rem">Patient rating: ${stars(a.review.rating)} ${a.review.comment ? '“' + esc(a.review.comment) + '”' : ''}</div>` : ''}
-    ${a.pay_status === 'claimed' ? `<div class="card notice tight small" style="margin:.6rem 0 0">💰 Patient says they paid ${rupees(a.fee)} by UPI${a.pay_ref ? ` (ref ${esc(a.pay_ref)})` : ''}. Check your bank/UPI app.
+    ${a.pay_status === 'claimed' ? `<div class="card notice tight small" style="margin:.6rem 0 0">💰 Patient says they paid ${rupees(dueOf(a))} by UPI${a.pay_ref ? ` (ref ${esc(a.pay_ref)})` : ''}. Check your bank/UPI app.
       <div class="flex" style="margin-top:.5rem"><button class="btn ok sm" data-pay="received">✓ Money received</button><button class="btn danger sm" data-pay="missing">Not received</button></div></div>` : ''}
     <div class="flex" style="margin-top:.7rem">
       ${a.status === 'requested' ? `<button class="btn ok" data-act="confirmed">✓ Accept</button><button class="btn danger" data-act="declined">Decline</button>` : ''}
       ${a.status === 'confirmed' ? `<button class="btn sm" data-act="completed">✓ Visit done</button><button class="btn danger sm" data-act="cancelled">Cancel</button>` : ''}
-      ${['confirmed', 'completed'].includes(a.status) && a.pay_status === 'unpaid' ? `<button class="btn ghost sm" data-pay="cash">💵 Got cash</button>` : ''}
+      ${['confirmed', 'completed'].includes(a.status) && a.pay_status === 'unpaid' ? `<button class="btn ghost sm" data-pay="cash">💵 Got cash ${rupees(dueOf(a))}</button>` : ''}
+      ${['confirmed', 'completed'].includes(a.status) && a.pay_status !== 'claimed' ? `<button class="btn ghost sm" data-editbill>🧾 ${a.bill ? 'Change bill' : 'Make bill'}</button>` : ''}
+      ${a.bill ? '<button class="btn ghost sm" data-showbill>See / print bill</button>' : ''}
       <button class="btn ghost sm" data-chat="${a.patient_id}">💬 Chat</button>
     </div></div>`;
 }
-function wireAppts(view, reload) {
+function wireAppts(view, reload, list) {
   $$('[data-appt]', view).forEach((card) => {
     const id = card.dataset.appt;
     $$('[data-act]', card).forEach((b) => {
@@ -126,6 +132,10 @@ function wireAppts(view, reload) {
         } catch (e) { toast(e.message, true); }
       };
     });
+    const appt = list.find((x) => String(x.id) === id);
+    const eb = $('[data-editbill]', card), sb = $('[data-showbill]', card);
+    if (eb) eb.onclick = () => editBill(appt, me.profile.services || [], reload);
+    if (sb) sb.onclick = () => showBill(appt);
     const c = $('[data-chat]', card);
     if (c) c.onclick = () => openChat(c.dataset.chat);
   });
@@ -133,7 +143,7 @@ function wireAppts(view, reload) {
 async function openChat(patientId) {
   try { const c = await api('/conversations', { method: 'POST', body: { patient_id: patientId } }); location.hash = `#/chat/${c.id}`; } catch (e) { toast(e.message, true); }
 }
-const paidOn = (a, day) => a.pay_status === 'paid' && a.paid_at && localDate(new Date(a.paid_at)) === day;
+const paidOn = (a, day) => a.paid_amount > 0 && a.paid_at && localDate(new Date(a.paid_at)) === day;
 
 // ---------- Dashboard ----------
 async function dashboard(view) {
@@ -143,7 +153,7 @@ async function dashboard(view) {
   const pending = list.filter((a) => a.status === 'requested' && a.date >= today).sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
   const todays = list.filter((a) => a.date === today && a.status === 'confirmed').sort((a, b) => a.time.localeCompare(b.time));
   const claimed = list.filter((a) => a.pay_status === 'claimed');
-  const earnedToday = list.filter((a) => paidOn(a, today)).reduce((n, a) => n + a.fee, 0);
+  const earnedToday = list.filter((a) => paidOn(a, today)).reduce((n, a) => n + a.paid_amount, 0);
   const p = me.profile;
   const missing = [!p.clinic_name && 'clinic name', p.lat == null && 'clinic location', !p.upi_id && 'UPI ID (to get paid online)'].filter(Boolean);
   const hour = new Date().getHours();
@@ -173,7 +183,7 @@ async function dashboard(view) {
     try { me = await api('/me', { method: 'PUT', body: { accepting: e.target.checked } }); toast(e.target.checked ? 'You are online' : 'You are offline'); dashboard(view); } catch (ex) { e.target.checked = !e.target.checked; toast(ex.message, true); }
   };
   $('[data-myqr]', view).onclick = () => myQr();
-  wireAppts(view, () => dashboard(view));
+  wireAppts(view, () => dashboard(view), list);
   return onEvent((t) => { if ((t === 'appointment' || t === 'message' || t === 'read') && view.isConnected) dashboard(view); });
 }
 
@@ -207,7 +217,7 @@ async function appointments(view) {
     <div class="tabs">${Object.keys(groups).map((k) => `<button data-t="${k}" class="${tab === k ? 'on' : ''}">${labels[k]} (${groups[k].length})</button>`).join('')}</div>
     ${groups[tab].length ? groups[tab].map((a) => apptCard(a)).join('') : `<div class="card">${empty('📅', 'Nothing here.')}</div>`}`;
   $$('[data-t]', view).forEach((b) => { b.onclick = () => { tab = b.dataset.t; appointments(view); }; });
-  wireAppts(view, () => appointments(view));
+  wireAppts(view, () => appointments(view), list);
   return onEvent((t) => { if (t === 'appointment' && view.isConnected) appointments(view); });
 }
 
@@ -215,8 +225,9 @@ async function appointments(view) {
 async function earnings(view) {
   const [list, s] = await Promise.all([api('/appointments'), api('/summary')]);
   const today = localDate(), month = today.slice(0, 7);
-  const paid = list.filter((a) => a.pay_status === 'paid').sort((a, b) => String(b.paid_at).localeCompare(String(a.paid_at)));
-  const sum = (arr) => arr.reduce((n, a) => n + a.fee, 0);
+  const paid = list.filter((a) => a.paid_amount > 0).sort((a, b) => String(b.paid_at).localeCompare(String(a.paid_at)));
+  const sum = (arr) => arr.reduce((n, a) => n + a.paid_amount, 0);
+  const left = (arr) => arr.reduce((n, a) => n + dueOf(a), 0);
   const todayAmt = sum(paid.filter((a) => paidOn(a, today)));
   const monthAmt = sum(paid.filter((a) => a.paid_at && localDate(new Date(a.paid_at)).slice(0, 7) === month));
   const claimed = list.filter((a) => a.pay_status === 'claimed');
@@ -228,13 +239,13 @@ async function earnings(view) {
     ${s.commission_due ? `<div class="card notice small">Platform fee due: <b>${rupees(s.commission_due)}</b> (${rupees(s.commission_per_visit || 0)} per paid visit). Please pay the app owner.</div>` : ''}
     <div class="flex quick"><button class="btn grow" data-myqr>📱 Show my payment QR</button></div>
     ${claimed.length ? `<div class="section-title">Check these payments (${claimed.length})</div>${claimed.map((a) => apptCard(a)).join('')}` : ''}
-    ${due.length ? `<div class="section-title">Not paid yet (${due.length}) · ${rupees(sum(due))}</div>${due.map((a) => apptCard(a)).join('')}` : ''}
+    ${due.length ? `<div class="section-title">Not paid yet (${due.length}) · ${rupees(left(due))}</div>${due.map((a) => apptCard(a)).join('')}` : ''}
     <div class="section-title">Received (${paid.length}) · UPI ${upi} · Cash ${cash}</div>
     ${paid.length ? `<div class="list">${paid.slice(0, 100).map((a) => `<div class="row"><div class="avatar">${esc(initials(a.patient_name))}</div>
       <div class="grow"><div class="row-title ellipsis">${esc(a.patient_name)}</div><div class="tiny muted">Visit ${esc(fmtDate(a.date))} · ${a.pay_method === 'cash' ? '💵 Cash' : '📱 UPI'}${a.pay_ref ? ' · ref ' + esc(a.pay_ref) : ''}</div></div>
-      <b class="money">+${rupees(a.fee)}</b></div>`).join('')}</div>` : `<div class="card">${empty('💰', 'No payments yet. Add your UPI ID in Profile so patients can pay you online.')}</div>`}`;
+      <b class="money">+${rupees(a.paid_amount)}</b></div>`).join('')}</div>` : `<div class="card">${empty('💰', 'No payments yet. Add your UPI ID in Profile so patients can pay you online.')}</div>`}`;
   $('[data-myqr]', view).onclick = () => myQr();
-  wireAppts(view, () => earnings(view));
+  wireAppts(view, () => earnings(view), list);
   return onEvent((t) => { if (t === 'appointment' && view.isConnected) earnings(view); });
 }
 
@@ -285,7 +296,7 @@ async function patientPage(view, params) {
     <div class="section-title">Exercise plan</div>
     <div class="list">${exs.length ? exs.map((e) => `<div class="row"><div class="grow"><div class="row-title">${esc(e.title)} ${e.done_today ? '<span class="badge st-confirmed">Done today</span>' : ''}</div>
         <div class="small">${esc(e.sets_reps)}</div>${e.instructions ? `<div class="small muted">${esc(e.instructions)}</div>` : ''}
-        <div class="tiny muted">Done ${e.done_last7}/7 days</div></div>
+        ${videoTile(e)}<div class="tiny muted">Done ${e.done_last7}/7 days</div></div>
         <button class="btn danger sm" data-del="${e.id}" aria-label="Remove">Remove</button></div>`).join('') : '<div class="row muted small">No exercises yet.</div>'}</div>
     <form class="card" data-add><h2>Add exercise</h2>
       <p class="tiny muted">Tap a ready exercise to fill the form, then change anything.</p>
@@ -293,24 +304,54 @@ async function patientPage(view, params) {
       <label>Exercise name</label><input name="title" required maxlength="120">
       <label>Sets / reps</label><input name="sets_reps" maxlength="120" placeholder="e.g. 3 sets x 10 reps">
       <label>Instructions</label><textarea name="instructions" maxlength="1000"></textarea>
+      ${USE_SUPABASE ? `<label>🎬 Short exercise video (up to 1.5 minutes)</label>
+      <div class="vid-pick"><label class="btn ghost sm">🎥 Record now<input type="file" accept="video/*" capture="environment" data-vfile></label>
+        <label class="btn ghost sm">📁 Choose from phone<input type="file" accept="video/*" data-vfile></label></div>
+      <div class="small" data-vstate style="margin-top:.4rem"></div>` : ''}
+      <label>▶️ Or a YouTube link (for longer videos)</label><input name="video_url" inputmode="url" maxlength="300" placeholder="https://youtu.be/…">
       <div class="form-error"></div><button class="btn block">Add to plan</button></form>
     <div class="section-title">Visits</div>
     ${appts.length ? appts.map((a) => apptCard(a, { showPatient: false })).join('') : '<div class="card muted small">No visits yet.</div>'}`;
 
   $('[data-chat]', view).onclick = () => openChat(pid);
+  wireVideos(view, exs);
   const form = $('[data-add]', view);
+  let videoPath = '', working = false;
+  const vstate = $('[data-vstate]', form);
+  $$('[data-vfile]', form).forEach((inp) => {
+    inp.onchange = async () => {
+      const file = inp.files[0]; inp.value = '';
+      if (!file || working) return;
+      working = true;
+      const submit = $('button:not([type])', form); submit.disabled = true;
+      try {
+        vstate.textContent = 'Preparing video… keep this screen open.';
+        const blob = await prepareVideo(file, (p) => { vstate.textContent = `Making the video smaller… ${p}%. Keep this screen open.`; });
+        vstate.textContent = `Uploading… (${(blob.size / 1048576).toFixed(1)} MB)`;
+        const { path } = await api('/exercise-video', { method: 'POST', body: { blob } });
+        if (videoPath) api('/exercise-video', { method: 'DELETE', body: { path: videoPath } }).catch(() => {});
+        videoPath = path;
+        vstate.innerHTML = '✅ <b>Video added.</b> Now tap "Add to plan".';
+      } catch (ex) { vstate.innerHTML = `<span class="warn-text">${esc(ex.message)}</span>`; }
+      working = false; submit.disabled = false;
+    };
+  });
+  // live updates must not wipe a half-filled form
+  const editing = () => working || videoPath || form.title.value || form.instructions.value || form.video_url.value;
   $$('[data-tpl]', view).forEach((b) => {
     b.onclick = () => { const t = TEMPLATES[b.dataset.tpl]; form.title.value = t[0]; form.sets_reps.value = t[1]; form.instructions.value = t[2]; };
   });
   form.onsubmit = async (e) => {
     e.preventDefault();
-    try { await busy($('button:not([type])', form), () => api('/exercises', { method: 'POST', body: { patient_id: pid, ...formData(form) } })); toast('Exercise added'); patientPage(view, params); } catch (ex) { $('.form-error', form).textContent = ex.message; }
+    try {
+      const body = { patient_id: pid, ...formData(form), video_url: cleanLink(form.video_url.value), video_path: videoPath };
+      await busy($('button:not([type])', form), () => api('/exercises', { method: 'POST', body })); toast('Exercise added'); patientPage(view, params); } catch (ex) { $('.form-error', form).textContent = ex.message; }
   };
   $$('[data-del]', view).forEach((b) => {
     b.onclick = async () => { if (!confirm('Remove this exercise from the plan?')) return; await api(`/exercises/${b.dataset.del}`, { method: 'DELETE' }); patientPage(view, params); };
   });
-  wireAppts(view, () => patientPage(view, params));
-  return onEvent((t, d) => { if (view.isConnected && (t === 'appointment' || (t === 'exercise' && (d.patient_id == null || String(d.patient_id) === String(pid))))) patientPage(view, params); });
+  wireAppts(view, () => patientPage(view, params), appts);
+  return onEvent((t, d) => { if (view.isConnected && !editing() && (t === 'appointment' || (t === 'exercise' && (d.patient_id == null || String(d.patient_id) === String(pid))))) patientPage(view, params); });
 }
 
 // ---------- Profile & schedule ----------
@@ -330,7 +371,10 @@ async function profile(view) {
         <div><label>Qualification</label><input name="qualification" value="${esc(p.qualification)}" placeholder="BPT, MPT"></div>
         <div><label>Experience (years)</label><input name="experience_years" type="number" min="0" max="70" value="${p.experience_years}"></div>
       </div>
-      <label>Fee per visit (₹)</label><input name="fee" type="number" min="0" max="100000" value="${p.fee}">
+      <div class="grid2">
+        <div><label>🏥 Clinic visit fee (₹)</label><input name="fee" type="number" min="0" max="100000" value="${p.fee}"></div>
+        <div><label>🏠 Home visit fee (₹)</label><input name="home_fee" type="number" min="0" max="100000" value="${p.home_fee || p.fee}"></div>
+      </div>
       <label>About / services</label><textarea name="bio" maxlength="1000" placeholder="What you treat, languages you speak…">${esc(p.bio)}</textarea>
       <h2 style="margin-top:1.2rem">Clinic</h2>
       <label>Clinic name</label><input name="clinic_name" value="${esc(p.clinic_name)}">
@@ -343,6 +387,10 @@ async function profile(view) {
       <label>Name on bank account</label><input name="upi_name" value="${esc(p.upi_name)}" placeholder="As shown in your UPI app">
       <div class="form-error"></div><button class="btn block">Save profile</button>
     </form>
+    <div class="card"><h2>🧾 Price list</h2>
+      <p class="small muted">Your special exercises and services with prices, e.g. Dry needling ₹300. Add them to a bill with one tap. Patients also see this list on your page.</p>
+      <div data-lines></div><button type="button" class="btn ghost sm" data-addline>+ Add service</button>
+      <div class="form-error" data-lineerr></div><button type="button" class="btn block" data-savelines>Save price list</button></div>
     <div class="card"><div class="between"><div><h2 style="margin:0">📍 Clinic location</h2>
       <div class="small muted">${p.lat != null ? 'Patients nearby can find you.' : 'Not set – patients cannot find you by distance.'}</div></div>
       <button class="btn sm" data-loc>${p.lat != null ? 'Change' : 'Set on map'}</button></div>
@@ -367,6 +415,12 @@ async function profile(view) {
     e.preventDefault();
     const err = $('.form-error', e.target); err.textContent = '';
     try { me = await busy($('button', e.target), () => api('/me', { method: 'PUT', body: formData(e.target) })); $('.who').textContent = me.name; toast('Profile saved'); } catch (ex) { err.textContent = ex.message; }
+  };
+  const ed = linesEditor($('[data-lines]', view), p.services || []);
+  $('[data-addline]', view).onclick = () => ed.add().querySelector('input').focus();
+  $('[data-savelines]', view).onclick = async (e) => {
+    const err = $('[data-lineerr]', view); err.textContent = '';
+    try { const services = checkLines(ed.items()); me = await busy(e.target, () => api('/me', { method: 'PUT', body: { services } })); toast('Price list saved'); } catch (ex) { err.textContent = ex.message; }
   };
   $('[data-loc]', view).onclick = async () => {
     const pt = await pickLocation(p.lat != null ? p : null, 'Clinic location');
