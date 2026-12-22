@@ -197,7 +197,6 @@ textarea { min-height: 84px; resize: vertical; }
 .choice input:focus-visible + span { outline: 2px solid var(--brand); }
 .summary { background: #f9fafb; border-radius: 10px; padding: .7rem .8rem; margin-top: .9rem; font-size: .9rem; display: grid; gap: .3rem; }
 .summary:empty { display: none; }
-.sticky-cta { position: sticky; bottom: calc(var(--nav-h) + 8px); display: flex; justify-content: space-between; align-items: center; background: #fff; border: 1px solid var(--line); border-radius: 14px; padding: .6rem .7rem .6rem 1rem; box-shadow: 0 6px 20px rgba(0,0,0,.12); z-index: 1100; }
 
 .tracker { list-style: none; display: flex; margin: .8rem 0 .4rem; padding: 0; counter-reset: s; }
 .tracker li { flex: 1; position: relative; text-align: center; font-size: .7rem; color: var(--muted); padding-top: 18px; }
@@ -295,3 +294,6 @@ details.card[open] summary { margin-bottom: .4rem; }
 .warn-text { color: var(--warn); }
 .admin-actions summary { color: var(--brand-dark); margin-top: .4rem; }
 @media (max-width: 480px) { .mini-stats { grid-template-columns: repeat(3, 1fr); } .status-grid { grid-template-columns: repeat(3, 1fr); } }
+
+/* keep the confirm button above the bottom menu when the booking form opens */
+[data-form] { scroll-margin-bottom: calc(var(--nav-h) + 20px); }

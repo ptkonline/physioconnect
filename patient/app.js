@@ -295,8 +295,7 @@ async function doctorPage(view, params) {
     <div class="card"><h2>Patient reviews ${d.reviews ? `<span class="rating">★ ${Number(d.rating).toFixed(1)}</span>` : ''}</h2>
       ${reviews.length ? reviews.map((r) => `<div class="review">${stars(r.rating)} <b class="small">${esc(r.patient_name)}</b> <span class="tiny muted">${esc(fmtDate(localDate(new Date(r.created_at))))}</span>
         ${r.comment ? `<div class="small">${esc(r.comment)}</div>` : ''}</div>`).join('') : '<p class="muted small">No reviews yet.</p>'}
-    </div>
-    <div class="sticky-cta"><div><b>${rupees(d.fee)}</b><span class="tiny muted"> / visit</span></div><a class="btn" href="#book" data-jump>Book visit</a></div>`;
+    </div>`;
 
   let map = null;
   if (d.lat != null) {
@@ -307,7 +306,6 @@ async function doctorPage(view, params) {
       if (coords) m.L.circleMarker([coords.lat, coords.lng], { radius: 8, color: '#1d4ed8', fillOpacity: 0.8 }).addTo(m.map);
     });
   }
-  $('[data-jump]', view).onclick = (e) => { e.preventDefault(); $('#book', view).scrollIntoView({ behavior: 'smooth' }); };
   $('[data-msg]', view).onclick = async (e) => {
     try { const c = await busy(e.target, () => api('/conversations', { method: 'POST', body: { doctor_id: d.id } })); location.hash = `#/chat/${c.id}`; } catch (ex) { toast(ex.message, true); }
   };
