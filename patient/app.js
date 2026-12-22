@@ -1,7 +1,7 @@
 import {
   $, $$, esc, api, toast, localDate, addDays, fmtDate, fmtTime, WEEKDAYS, initials, km, statusBadge, empty,
   mapsLink, onEvent, connectEvents, startRouter, formData, busy, getLocation, makeMap, pickLocation, modal,
-  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, icon,
+  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, icon, rateSheet,
 } from '../shared/core.js';
 import { initCalls } from '../shared/call.js';
 import { videoTile, wireVideos } from '../shared/video.js';
@@ -470,10 +470,11 @@ function visitCard(a) {
     ${a.reason ? `<div class="small muted">Problem: ${esc(a.reason)}</div>` : ''}
     ${a.doctor_note ? `<div class="small card notice tight" style="margin:.5rem 0 0">📝 Doctor's note: ${esc(a.doctor_note)}</div>` : ''}
     ${a.review ? `<div class="small" style="margin-top:.4rem">Your rating: ${stars(a.review.rating)}</div>` : ''}
+    ${a.patient_review ? `<div class="small" style="margin-top:.2rem">Doctor gave you: ${stars(a.patient_review.rating)}</div>` : ''}
     <div class="flex" style="margin-top:.7rem">
       ${canPay ? `<button class="btn sm" data-pay="${a.id}">💳 Pay ${rupees(dueOf(a))}</button>` : ''}
       ${a.bill ? `<button class="btn ghost sm" data-bill="${a.id}">🧾 See bill</button>` : ''}
-      ${a.status === 'completed' && !a.review ? `<button class="btn sm ok" data-rate="${a.id}">★ Rate visit</button>` : ''}
+      ${a.status === 'completed' && !a.review ? `<button class="btn sm ok" data-rate="${a.id}">★ Rate doctor</button>` : ''}
       <button class="btn ghost sm" data-chat="${a.doctor_id}">💬 Chat</button>
       ${a.lat != null && a.visit_type === 'clinic' && a.status === 'confirmed' ? `<a class="btn ghost sm" target="_blank" rel="noopener" href="${mapsLink(a.lat, a.lng)}">🧭 Directions</a>` : ''}
       ${['requested', 'confirmed'].includes(a.status) ? `<button class="btn danger sm" data-cancel="${a.id}">Cancel</button>` : ''}
@@ -483,28 +484,10 @@ function visitCard(a) {
 }
 
 function rateVisit(a, done) {
-  let rating = 0;
-  const { el, close } = modal(`
-    <div class="between"><h2>How was your visit?</h2><button class="btn ghost sm" data-x>Close</button></div>
-    <p class="muted small">${esc(a.doctor_name)} · ${esc(fmtDate(a.date))}</p>
-    <div class="star-pick" role="radiogroup" aria-label="Rating">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-star="${n}" aria-label="${n} star">★</button>`).join('')}</div>
-    <textarea data-comment maxlength="500" placeholder="Tell others about your experience (optional)"></textarea>
-    <div class="form-error"></div>
-    <button class="btn block big" data-send disabled>Submit rating</button>`);
-  el.querySelector('[data-x]').onclick = close;
-  $$('[data-star]', el).forEach((b) => {
-    b.onclick = () => {
-      rating = Number(b.dataset.star);
-      $$('[data-star]', el).forEach((x) => x.classList.toggle('on', Number(x.dataset.star) <= rating));
-      el.querySelector('[data-send]').disabled = false;
-    };
+  rateSheet({
+    title: 'How was your visit?', sub: `${a.doctor_name} · ${fmtDate(a.date)}`, hint: 'Tell others about your experience (optional)',
+    send: (body) => api(`/appointments/${a.id}/review`, { method: 'POST', body }), done,
   });
-  el.querySelector('[data-send]').onclick = async (e) => {
-    try {
-      await busy(e.target, () => api(`/appointments/${a.id}/review`, { method: 'POST', body: { rating, comment: el.querySelector('[data-comment]').value } }));
-      close(); toast('Thanks for your rating! ⭐'); done();
-    } catch (ex) { el.querySelector('.form-error').textContent = ex.message; }
-  };
 }
 
 // ---------------- Exercises ----------------
@@ -538,7 +521,7 @@ async function profile(view) {
   me = await api('/me');
   const p = me.profile || {};
   view.innerHTML = `
-    <div class="profile-head"><div class="avatar xl">${esc(initials(me.name))}</div><div><h1 style="margin:0">${esc(me.name)}</h1><div class="muted small">📱 ${esc(me.phone)}</div></div></div>
+    <div class="profile-head"><div class="avatar xl">${esc(initials(me.name))}</div><div><h1 style="margin:0">${esc(me.name)}</h1><div class="muted small">📱 ${esc(me.phone)}${p.reviews ? ` · ${ratingLine(p)}` : ''}</div></div></div>
     <form class="card" data-profile><h2>My details</h2>
       <label>Full name</label><input name="name" value="${esc(me.name)}" required>
       <label>Email (optional)</label><input name="email" type="email" value="${esc(me.email)}">

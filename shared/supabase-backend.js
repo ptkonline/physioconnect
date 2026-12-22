@@ -24,7 +24,14 @@ function fromSupabase(e) {
 async function rpc(fn, args = {}) {
   let res;
   try { res = await sb.rpc(fn, args); } catch { throw fail('Cannot reach Supabase. Check your internet.', 0); }
-  if (res.error) throw fromSupabase(res.error);
+  if (res.error) {
+    const e = fromSupabase(res.error);
+    if (e.status === 423) { // the owner made this account inactive
+      await sb.auth.signOut({ scope: 'local' }).catch(() => {});
+      if (document.querySelector('.nav')) { sessionStorage.setItem('pc-note', e.message); location.reload(); }
+    }
+    throw e;
+  }
   return res.data;
 }
 function phone(v) {
@@ -103,7 +110,11 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
   await signedIn();
 
   if (is('GET', /^\/me$/)) {
-    const me = await rpc('get_me');
+    const me = await rpc('get_me').catch((e) => {
+      if (e.status !== 423) throw e;
+      sessionStorage.setItem('pc-note', e.message); // shown on the login screen
+      throw fail('Please log in.', 401);
+    });
     if (me.role !== ROLE) { await sb.auth.signOut(); throw fail('Please log in.', 401); }
     return me;
   }
@@ -156,7 +167,7 @@ export async function sbApi(path, { method = 'GET', body = {} } = {}) {
   }
   if (is('POST', /^\/appointments\/\d+\/bill$/)) return rpc('save_bill', { p_id: Number(id()), p_items: body.items }).then(alertOther('bill'));
   if (is('POST', /^\/appointments\/\d+\/review$/)) {
-    return rpc('rate_appointment', { p_id: Number(id()), p_rating: Number(body.rating), p_comment: body.comment || '' });
+    return rpc(ROLE === 'doctor' ? 'rate_patient' : 'rate_appointment', { p_id: Number(id()), p_rating: Number(body.rating), p_comment: body.comment || '' });
   }
   if (is('POST', /^\/conversations\/\d+\/signal$/)) {
     return rpc('send_signal', { p_conv: Number(id()), p_kind: body.kind, p_data: body.data ?? null });

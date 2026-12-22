@@ -112,6 +112,31 @@ export function stars(r, size = '') {
   const full = Math.round(r);
   return `<span class="stars ${size}" aria-label="${r} out of 5">${'★'.repeat(full)}<span class="off">${'★'.repeat(5 - full)}</span></span>`;
 }
+/** Star picker used by patients (for a doctor) and doctors (for a patient). */
+export function rateSheet({ title, sub, hint, send, done }) {
+  let rating = 0;
+  const { el, close } = modal(`
+    <div class="between"><h2>${esc(title)}</h2><button class="btn ghost sm" data-x>Close</button></div>
+    <p class="muted small">${esc(sub)}</p>
+    <div class="star-pick" role="radiogroup" aria-label="Rating">${[1, 2, 3, 4, 5].map((n) => `<button type="button" data-star="${n}" aria-label="${n} star">★</button>`).join('')}</div>
+    <textarea data-comment maxlength="500" placeholder="${esc(hint)}"></textarea>
+    <div class="form-error"></div>
+    <button class="btn block big" data-send disabled>Submit rating</button>`);
+  el.querySelector('[data-x]').onclick = close;
+  $$('[data-star]', el).forEach((b) => {
+    b.onclick = () => {
+      rating = Number(b.dataset.star);
+      $$('[data-star]', el).forEach((x) => x.classList.toggle('on', Number(x.dataset.star) <= rating));
+      el.querySelector('[data-send]').disabled = false;
+    };
+  });
+  el.querySelector('[data-send]').onclick = async (e) => {
+    try {
+      await busy(e.target, () => send({ rating, comment: el.querySelector('[data-comment]').value }));
+      close(); toast('Thanks for your rating! ⭐'); done();
+    } catch (ex) { el.querySelector('.form-error').textContent = ex.message; }
+  };
+}
 export function ratingLine(d) {
   return d.reviews ? `<span class="rating">★ ${Number(d.rating).toFixed(1)} <span class="muted">(${d.reviews})</span></span>` : '<span class="tiny muted">New</span>';
 }
@@ -345,6 +370,8 @@ export function pickLocation(initial, title = 'Choose location') {
 
 // ---------- login / register ----------
 export function renderAuth(root, { role, title, tagline, extraRegister = '', onDone, allowRegister = true, startMode = 'login', note = '' }) {
+  const why = sessionStorage.getItem('pc-note');
+  if (why) { sessionStorage.removeItem('pc-note'); note = esc(why); }
   let mode = allowRegister ? startMode : 'login';
   function draw() {
     root.innerHTML = `

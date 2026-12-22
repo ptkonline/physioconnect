@@ -379,3 +379,5 @@ input, select, textarea { border-radius: 12px; border-color: #d5dbe1; }
 @media (min-width: 640px) { .modal { border-radius: 22px; } }
 a:focus-visible, button:focus-visible, summary:focus-visible { outline: 3px solid var(--brand); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+.st-off { background: var(--bad-soft); color: var(--bad); }
+.mini-stats.four { grid-template-columns: repeat(4, 1fr); }

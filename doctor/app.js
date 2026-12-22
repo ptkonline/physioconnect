@@ -1,7 +1,7 @@
 import {
   $, $$, esc, api, toast, localDate, fmtDate, fmtTime, WEEKDAYS, initials, statusBadge, empty,
   onEvent, connectEvents, startRouter, formData, busy, makeMap, pickLocation, modal,
-  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, icon, mapsLink, USE_SUPABASE,
+  renderAuth, renderConversations, renderChat, trackUnread, tracker, payBadge, rupees, stars, ratingLine, showUpiSheet, dueOf, icon, rateSheet, mapsLink, USE_SUPABASE,
 } from '../shared/core.js';
 import { initCalls } from '../shared/call.js';
 import { cleanLink, prepareVideo, videoTile, wireVideos } from '../shared/video.js';
@@ -83,7 +83,7 @@ function apptCard(a, { showPatient = true } = {}) {
   return `<div class="card visit" data-appt="${a.id}">
     <div class="between"><b>${esc(fmtDate(a.date))}, ${fmtTime(a.time)}</b>${statusBadge(a.status)}</div>
     ${showPatient ? `<div class="flex" style="margin-top:.5rem;flex-wrap:nowrap"><div class="avatar">${esc(initials(a.patient_name))}</div>
-      <div class="grow"><a href="#/patient/${a.patient_id}" class="row-title">${esc(a.patient_name)}</a>
+      <div class="grow"><a href="#/patient/${a.patient_id}" class="row-title">${esc(a.patient_name)}</a> ${a.patient_stars?.reviews ? ratingLine(a.patient_stars) : ''}
         <div class="small"><a href="tel:${esc(a.patient_phone)}">📞 ${esc(a.patient_phone)}</a></div></div>
       <div class="right"><b>${rupees(a.fee)}</b>${payBadge(a)}</div></div>`
     : `<div class="between" style="margin-top:.3rem"><span></span><span class="flex"><b>${rupees(a.fee)}</b>${payBadge(a)}</span></div>`}
@@ -93,6 +93,7 @@ function apptCard(a, { showPatient = true } = {}) {
     ${a.reason ? `<div class="small" style="margin-top:.3rem">Problem: ${esc(a.reason)}</div>` : ''}
     ${a.doctor_note ? `<div class="small muted" style="margin-top:.3rem">Your note: ${esc(a.doctor_note)}</div>` : ''}
     ${a.review ? `<div class="small" style="margin-top:.3rem">Patient rating: ${stars(a.review.rating)} ${a.review.comment ? '“' + esc(a.review.comment) + '”' : ''}</div>` : ''}
+    ${a.patient_review ? `<div class="small" style="margin-top:.3rem">You gave the patient: ${stars(a.patient_review.rating)} ${a.patient_review.comment ? '“' + esc(a.patient_review.comment) + '”' : ''}</div>` : ''}
     ${a.pay_status === 'claimed' ? `<div class="card notice tight small" style="margin:.6rem 0 0">💰 Patient says they paid ${rupees(dueOf(a))} by UPI${a.pay_ref ? ` (ref ${esc(a.pay_ref)})` : ''}. Check your bank/UPI app.
       <div class="flex" style="margin-top:.5rem"><button class="btn ok sm" data-pay="received">✓ Money received</button><button class="btn danger sm" data-pay="missing">Not received</button></div></div>` : ''}
     <div class="flex" style="margin-top:.7rem">
@@ -100,6 +101,7 @@ function apptCard(a, { showPatient = true } = {}) {
       ${a.status === 'confirmed' ? `<button class="btn sm" data-act="completed">✓ Visit done</button><button class="btn danger sm" data-act="cancelled">Cancel</button>` : ''}
       ${['confirmed', 'completed'].includes(a.status) && a.pay_status === 'unpaid' ? `<button class="btn ghost sm" data-pay="cash">💵 Got cash ${rupees(dueOf(a))}</button>` : ''}
       ${['confirmed', 'completed'].includes(a.status) && a.pay_status !== 'claimed' ? `<button class="btn ghost sm" data-editbill>🧾 ${a.bill ? 'Change bill' : 'Make bill'}</button>` : ''}
+      ${a.status === 'completed' && !a.patient_review ? '<button class="btn ok sm" data-ratep>★ Rate patient</button>' : ''}
       ${a.bill ? '<button class="btn ghost sm" data-showbill>See / print bill</button>' : ''}
       <button class="btn ghost sm" data-chat="${a.patient_id}">💬 Chat</button>
     </div></div>`;
@@ -107,6 +109,13 @@ function apptCard(a, { showPatient = true } = {}) {
 function wireAppts(view, reload, list) {
   $$('[data-appt]', view).forEach((card) => {
     const id = card.dataset.appt;
+    $('[data-ratep]', card)?.addEventListener('click', () => {
+      const a = list.find((x) => String(x.id) === id);
+      rateSheet({
+        title: 'Rate this patient', sub: `${a.patient_name || 'Patient'} · ${fmtDate(a.date)}`, hint: 'Private note (optional). Only you and the app owner can read it.',
+        send: (body) => api(`/appointments/${id}/review`, { method: 'POST', body }), done: reload,
+      });
+    });
     $$('[data-act]', card).forEach((b) => {
       b.onclick = async () => {
         const status = b.dataset.act;
@@ -288,7 +297,7 @@ async function patientPage(view, params) {
     <div class="card" style="margin-top:.5rem">
       <div class="flex" style="flex-wrap:nowrap"><div class="avatar lg">${esc(initials(p.name))}</div>
         <div class="grow"><h1 style="margin:0">${esc(p.name)}</h1>
-          <div class="muted small">${[p.age && `${p.age} yrs`, p.gender, p.city].filter(Boolean).map(esc).join(' · ')}</div></div></div>
+          ${p.reviews ? `<div>${ratingLine(p)}</div>` : ''}<div class="muted small">${[p.age && `${p.age} yrs`, p.gender, p.city].filter(Boolean).map(esc).join(' · ')}</div></div></div>
       ${p.problem ? `<p style="margin-top:.7rem"><b>Problem:</b> ${esc(p.problem)}</p>` : ''}
       <div class="flex" style="margin-top:.7rem"><button class="btn" data-chat>💬 Chat</button>
         <a class="btn ghost" href="tel:${esc(p.phone)}">📞 ${esc(p.phone)}</a></div>

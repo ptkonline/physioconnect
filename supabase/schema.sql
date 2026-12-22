@@ -181,6 +181,19 @@ do $$ begin
   end if;
 end $$;
 
+-- v5: owner can make an account inactive; doctors can give stars to patients
+alter table public.profiles add column if not exists blocked_at timestamptz;  -- not null = inactive, cannot use the app
+create table if not exists public.patient_reviews (
+  appointment_id bigint primary key references public.appointments(id) on delete cascade,
+  doctor_id uuid not null references public.profiles(id) on delete cascade,
+  patient_id uuid not null references public.profiles(id) on delete cascade,
+  rating int not null check (rating between 1 and 5),
+  comment text not null default '' check (char_length(comment) <= 500),
+  created_at timestamptz not null default now()
+);
+create index if not exists patient_reviews_patient on public.patient_reviews (patient_id);
+alter table public.patient_reviews enable row level security;  -- read/write only through functions
+
 -- ---------- row level security: users can only READ their own rows directly ----------
 -- All writes go through the functions below (they check who is calling).
 alter table public.profiles enable row level security;
@@ -243,12 +256,34 @@ begin
   raise exception using errcode = 'PT' || code::text, message = msg;
 end $$;
 
-create or replace function public._uid() returns uuid language plpgsql stable as $$
+create or replace function public._active(u uuid) returns boolean
+language sql stable security definer set search_path = public as $$
+  select not exists (select 1 from profiles where id = u and blocked_at is not null) $$;
+create or replace function public.is_active() returns boolean
+language sql stable security definer set search_path = public as $$ select _active(auth.uid()) $$;
+
+-- Every function starts here, so an inactive account is stopped everywhere at once.
+create or replace function public._uid() returns uuid language plpgsql stable security definer set search_path = public as $$
 declare u uuid := auth.uid();
 begin
-  if u is null then perform public.app_fail(401, 'Please log in.'); end if;
+  if u is null then perform app_fail(401, 'Please log in.'); end if;
+  if not _active(u) then perform app_fail(423, 'Your account is inactive. Please contact the app owner.'); end if;
   return u;
 end $$;
+-- The same for direct reads and live updates.
+do $$
+declare t text;
+begin
+  foreach t in array array['profiles','doctor_profiles','working_hours','patient_profiles','appointments','conversations','messages','exercises','exercise_logs','call_signals'] loop
+    execute format('drop policy if exists active_only on public.%I', t);
+    execute format('create policy active_only on public.%I as restrictive for select to authenticated using ((select public.is_active()))', t);
+  end loop;
+end $$;
+
+-- Average stars that doctors gave a patient.
+create or replace function public._patient_stars(p uuid) returns jsonb
+language sql stable security definer set search_path = public as $$
+  select jsonb_build_object('rating', round(avg(rating)::numeric, 1), 'reviews', count(*)) from patient_reviews where patient_id = p $$;
 
 create or replace function public._role(u uuid) returns text language plpgsql stable security definer set search_path = public as $$
 declare r text;
@@ -294,7 +329,7 @@ language sql stable security definer set search_path = public as $$
   select jsonb_build_object('id', d.user_id, 'name', nm, 'specialty', d.specialty, 'qualification', d.qualification,
     'experience_years', d.experience_years, 'fee', d.fee, 'home_fee', d.home_fee, 'services', d.services, 'bio', d.bio, 'clinic_name', d.clinic_name,
     'address', d.address, 'city', d.city, 'lat', d.lat, 'lng', d.lng, 'home_visit', d.home_visit,
-    'accepting', d.accepting, 'slot_minutes', d.slot_minutes, 'upi_id', d.upi_id, 'upi_name', d.upi_name,
+    'accepting', d.accepting and public._active(d.user_id), 'slot_minutes', d.slot_minutes, 'upi_id', d.upi_id, 'upi_name', d.upi_name,
     'rating', (select round(avg(r.rating)::numeric, 1) from public.reviews r where r.doctor_id = d.user_id),
     'reviews', (select count(*) from public.reviews r where r.doctor_id = d.user_id),
     'distance_km', case when flat is null or flng is null or d.lat is null or d.lng is null then null
@@ -350,7 +385,7 @@ begin
   end if;
   select * into p from patient_profiles where user_id = uid;
   return jsonb_build_object('id', u.id, 'role', u.role, 'name', u.name, 'phone', u.phone, 'email', u.email,
-    'profile', jsonb_build_object('age', p.age, 'gender', p.gender, 'problem', p.problem, 'city', p.city, 'lat', p.lat, 'lng', p.lng));
+    'profile', jsonb_build_object('age', p.age, 'gender', p.gender, 'problem', p.problem, 'city', p.city, 'lat', p.lat, 'lng', p.lng) || _patient_stars(uid));
 end $$;
 
 create or replace function public.update_me(p jsonb) returns jsonb
@@ -430,7 +465,7 @@ begin
     join profiles u on u.id = d.user_id
     cross join lateral (select case when p_lat is null or p_lng is null or d.lat is null or d.lng is null then null
                                     else _km(p_lat, p_lng, d.lat, d.lng) end as dist) k
-    where d.accepting
+    where d.accepting and u.blocked_at is null
       and (coalesce(p_specialty, '') = '' or d.specialty = p_specialty)
       and (term = '' or position(term in lower(u.name || ' ' || d.specialty || ' ' || d.clinic_name || ' ' || d.city || ' ' || d.address)) > 0)
       and (coalesce(p_radius, 0) <= 0 or p_lat is null or p_lng is null or (k.dist is not null and k.dist <= p_radius))
@@ -464,7 +499,7 @@ declare
   today date := (now() at time zone _tz())::date;
   now_min int := extract(hour from now_local)::int * 60 + extract(minute from now_local)::int;
 begin
-  select slot_minutes, accepting into prof from doctor_profiles where user_id = p_doctor;
+  select slot_minutes, accepting and _active(user_id) as accepting into prof from doctor_profiles where user_id = p_doctor;
   if not found then return res; end if;
   select start_time, end_time into wh from working_hours where doctor_id = p_doctor and weekday = extract(dow from p_date)::int;
   if not found then return res; end if;
@@ -514,12 +549,13 @@ end $$;
 -- ---------- appointments ----------
 create or replace function public._appt_json(p_id bigint, viewer uuid) returns jsonb
 language plpgsql stable security definer set search_path = public as $$
-declare a appointments; pn text; pp text; dn text; d doctor_profiles; base jsonb; rv reviews;
+declare a appointments; pn text; pp text; dn text; d doctor_profiles; base jsonb; rv reviews; pr patient_reviews;
 begin
   select * into a from appointments where id = p_id;
   if not found or (a.patient_id <> viewer and a.doctor_id <> viewer) then perform app_fail(404, 'Appointment not found.'); end if;
   select * into d from doctor_profiles where user_id = a.doctor_id;
   select * into rv from reviews where appointment_id = a.id;
+  select * into pr from patient_reviews where appointment_id = a.id;
   base := jsonb_build_object('id', a.id, 'date', a.date, 'time', a.time, 'visit_type', a.visit_type, 'status', a.status,
     'reason', a.reason, 'doctor_note', a.doctor_note, 'created_at', a.created_at, 'updated_at', a.updated_at,
     'patient_id', a.patient_id, 'doctor_id', a.doctor_id,
@@ -530,11 +566,13 @@ begin
   if a.doctor_id = viewer then
     select name, phone into pn, pp from profiles where id = a.patient_id;
     return base || jsonb_build_object('patient_name', pn, 'patient_phone', pp,
-      'commission', a.commission, 'commission_settled', a.commission_settled);
+      'commission', a.commission, 'commission_settled', a.commission_settled, 'patient_stars', _patient_stars(a.patient_id),
+      'patient_review', case when pr.rating is null then null else jsonb_build_object('rating', pr.rating, 'comment', pr.comment) end);
   end if;
   select name into dn from profiles where id = a.doctor_id;
   return base || jsonb_build_object('doctor_name', dn, 'specialty', d.specialty, 'clinic_name', d.clinic_name,
-    'address', d.address, 'city', d.city, 'lat', d.lat, 'lng', d.lng, 'upi_id', d.upi_id, 'upi_name', d.upi_name);
+    'address', d.address, 'city', d.city, 'lat', d.lat, 'lng', d.lng, 'upi_id', d.upi_id, 'upi_name', d.upi_name,
+    'patient_review', case when pr.rating is null then null else jsonb_build_object('rating', pr.rating) end);  -- the comment is only for the doctor and owner
 end $$;
 
 create or replace function public.get_appointment(p_id bigint) returns jsonb
@@ -667,6 +705,7 @@ declare uid uuid := _uid(); c conversations := _my_conv(p_conv, uid); m messages
 begin
   if char_length(b) < 1 then perform app_fail(400, 'Message is empty.'); end if;
   if char_length(b) > 2000 then perform app_fail(400, 'Message is too long (max 2000).'); end if;
+  if not _active(case when c.patient_id = uid then c.doctor_id else c.patient_id end) then perform app_fail(400, 'This account is inactive now, so it cannot get messages.'); end if;
   insert into messages (conversation_id, sender_id, body) values (c.id, uid, b) returning * into m;
   update conversations set last_at = m.created_at where id = c.id;
   return jsonb_build_object('id', m.id, 'conversation_id', m.conversation_id, 'sender_id', m.sender_id,
@@ -690,7 +729,9 @@ begin
   return (select coalesce(jsonb_agg(x order by x.name), '[]'::jsonb) from (
     select u.id, u.name, u.phone, pp.age, pp.gender, pp.problem, pp.city,
       (select max(date) from appointments a where a.patient_id = u.id and a.doctor_id = uid) as last_visit,
-      (select count(*) from appointments a where a.patient_id = u.id and a.doctor_id = uid and a.status = 'completed') as visits
+      (select count(*) from appointments a where a.patient_id = u.id and a.doctor_id = uid and a.status = 'completed') as visits,
+      (select round(avg(rating)::numeric, 1) from patient_reviews r where r.patient_id = u.id) as rating,
+      (select count(*) from patient_reviews r where r.patient_id = u.id) as reviews
     from profiles u join patient_profiles pp on pp.user_id = u.id
     where u.id in (select patient_id from appointments where doctor_id = uid
                    union select patient_id from conversations where doctor_id = uid)) x);
@@ -702,7 +743,7 @@ declare uid uuid := _uid(); res jsonb;
 begin
   if _role(uid) <> 'doctor' or not _has_relation(uid, p_id) then perform app_fail(404, 'Patient not found.'); end if;
   select jsonb_build_object('id', u.id, 'name', u.name, 'phone', u.phone, 'email', u.email, 'age', pp.age,
-    'gender', pp.gender, 'problem', pp.problem, 'city', pp.city) into res
+    'gender', pp.gender, 'problem', pp.problem, 'city', pp.city) || _patient_stars(u.id) into res
   from profiles u join patient_profiles pp on pp.user_id = u.id where u.id = p_id;
   if res is null then perform app_fail(404, 'Patient not found.'); end if;
   return res;
@@ -865,6 +906,22 @@ begin
   return _appt_json(p_id, uid);
 end $$;
 
+create or replace function public.rate_patient(p_id bigint, p_rating int, p_comment text default '') returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare uid uuid := _uid(); a appointments;
+begin
+  select * into a from appointments where id = p_id;
+  if not found or a.doctor_id <> uid then perform app_fail(404, 'Appointment not found.'); end if;
+  if a.status <> 'completed' then perform app_fail(400, 'You can rate a patient after the visit is completed.'); end if;
+  if p_rating is null or p_rating < 1 or p_rating > 5 then perform app_fail(400, 'Rating must be 1 to 5 stars.'); end if;
+  if char_length(btrim(coalesce(p_comment, ''))) > 500 then perform app_fail(400, 'Comment is too long (max 500).'); end if;
+  insert into patient_reviews (appointment_id, doctor_id, patient_id, rating, comment)
+    values (a.id, uid, a.patient_id, p_rating, btrim(coalesce(p_comment, '')))
+    on conflict (appointment_id) do update set rating = excluded.rating, comment = excluded.comment;
+  update appointments set updated_at = now() where id = a.id;
+  return _appt_json(p_id, uid);
+end $$;
+
 -- ---------- voice / video call setup ----------
 create or replace function public.send_signal(p_conv bigint, p_kind text, p_data jsonb default null) returns jsonb
 language plpgsql security definer set search_path = public as $$
@@ -873,6 +930,7 @@ begin
   if p_kind not in ('offer','answer','ice','end','decline','busy') then perform app_fail(400, 'Signal is not valid.'); end if;
   if pg_column_size(p_data) > 20000 then perform app_fail(413, 'Signal too large.'); end if;
   other := case when c.patient_id = uid then c.doctor_id else c.patient_id end;
+  if p_kind = 'offer' and not _active(other) then perform app_fail(400, 'This account is inactive now, so it cannot get calls.'); end if;
   select name into nm from profiles where id = uid;
   delete from call_signals where created_at < now() - interval '2 minutes';
   insert into call_signals (conversation_id, sender_id, sender_name, recipient_id, kind, data)
@@ -925,12 +983,12 @@ insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_typ
   on conflict (id) do update set public = false, file_size_limit = excluded.file_size_limit, allowed_mime_types = excluded.allowed_mime_types;
 create or replace function public.can_add_video(p_name text) returns boolean
 language sql stable security definer set search_path = public as $$
-  select split_part(p_name, '/', 1) = auth.uid()::text
+  select is_active() and split_part(p_name, '/', 1) = auth.uid()::text
     and exists (select 1 from profiles where id = auth.uid() and role = 'doctor') $$;
 create or replace function public.can_see_video(p_name text) returns boolean
 language sql stable security definer set search_path = public as $$
-  select split_part(p_name, '/', 1) = auth.uid()::text
-    or exists (select 1 from exercises e where e.video_path = p_name and e.active and e.patient_id = auth.uid()) $$;
+  select is_active() and (split_part(p_name, '/', 1) = auth.uid()::text
+    or exists (select 1 from exercises e where e.video_path = p_name and e.active and e.patient_id = auth.uid())) $$;
 drop policy if exists exercise_video_add on storage.objects;
 create policy exercise_video_add on storage.objects for insert to authenticated
   with check (bucket_id = 'exercise-videos' and public.can_add_video(name));
@@ -960,7 +1018,7 @@ declare
 begin
   return jsonb_build_object(
     'doctors', (select count(*) from profiles where role = 'doctor'),
-    'doctors_online', (select count(*) from doctor_profiles where accepting),
+    'doctors_online', (select count(*) from doctor_profiles where accepting and _active(user_id)),
     'doctors_incomplete', (select count(*) from doctor_profiles where lat is null or clinic_name = ''),
     'doctors_no_upi', (select count(*) from doctor_profiles where upi_id = ''),
     'patients', (select count(*) from profiles where role = 'patient'),
@@ -999,8 +1057,9 @@ language plpgsql stable security definer set search_path = public as $$
 declare aid uuid := _admin();
 begin
   return (select coalesce(jsonb_agg(x order by x.created_at desc), '[]'::jsonb) from (
-    select u.id, u.name, u.phone, u.email, u.created_at, d.specialty, d.clinic_name, d.city, d.fee, d.home_fee, d.accepting,
+    select u.id, u.name, u.phone, u.email, u.created_at, d.specialty, d.clinic_name, d.city, d.fee, d.home_fee, d.accepting, u.blocked_at is null as active,
       d.home_visit, d.upi_id <> '' as has_upi, d.lat is not null as has_location,
+      (select count(*) from appointments a where a.doctor_id = u.id and a.status in ('requested','confirmed') and a.date >= (now() at time zone _tz())::date) as upcoming,
       (select count(distinct patient_id) from appointments a where a.doctor_id = u.id) as patients,
       (select count(*) from appointments a where a.doctor_id = u.id) as bookings,
       (select count(*) from appointments a where a.doctor_id = u.id and a.status = 'completed') as completed,
@@ -1018,7 +1077,10 @@ language plpgsql stable security definer set search_path = public as $$
 declare aid uuid := _admin();
 begin
   return (select coalesce(jsonb_agg(x order by x.created_at desc), '[]'::jsonb) from (
-    select u.id, u.name, u.phone, u.email, u.created_at, p.age, p.gender, p.problem, p.city,
+    select u.id, u.name, u.phone, u.email, u.created_at, p.age, p.gender, p.problem, p.city, u.blocked_at is null as active,
+      (select count(*) from appointments a where a.patient_id = u.id and a.status in ('requested','confirmed') and a.date >= (now() at time zone _tz())::date) as upcoming,
+      (select round(avg(rating)::numeric, 1) from patient_reviews r where r.patient_id = u.id) as rating,
+      (select count(*) from patient_reviews r where r.patient_id = u.id) as reviews,
       (select count(*) from appointments a where a.patient_id = u.id) as bookings,
       (select count(*) from appointments a where a.patient_id = u.id and a.status = 'completed') as completed,
       (select max(date) from appointments a where a.patient_id = u.id) as last_visit,
@@ -1036,7 +1098,8 @@ begin
       a.pay_ref, a.paid_at, a.commission, a.commission_settled, a.created_at, a.updated_at,
       a.doctor_id, du.name as doctor_name, du.phone as doctor_phone, d.clinic_name, d.city,
       a.patient_id, pu.name as patient_name, pu.phone as patient_phone,
-      (select rating from reviews r where r.appointment_id = a.id) as rating
+      (select rating from reviews r where r.appointment_id = a.id) as rating,
+      (select rating from patient_reviews r where r.appointment_id = a.id) as patient_rating
     from appointments a join profiles du on du.id = a.doctor_id join profiles pu on pu.id = a.patient_id
     join doctor_profiles d on d.user_id = a.doctor_id
     where (coalesce(p_status, '') = '' or a.status = p_status)
@@ -1053,6 +1116,19 @@ declare aid uuid := _admin();
 begin
   update doctor_profiles set accepting = coalesce(p_accepting, false) where user_id = p_id;
   if not found then perform app_fail(404, 'Doctor not found.'); end if;
+  return jsonb_build_object('ok', true);
+end $$;
+
+-- Inactive: cannot log in or use the app, and doctors are hidden from patients. Nothing is deleted.
+create or replace function public.admin_set_active(p_id uuid, p_active boolean) returns jsonb
+language plpgsql security definer set search_path = public as $$
+declare aid uuid := _admin();
+begin
+  if p_active is null then perform app_fail(400, 'Status is not valid.'); end if;
+  update profiles set blocked_at = case when p_active then null else coalesce(blocked_at, now()) end
+    where id = p_id and role in ('patient','doctor');
+  if not found then perform app_fail(404, 'Account not found.'); end if;
+  if not p_active then delete from push_subs where user_id = p_id; end if;  -- their phone stops getting alerts
   return jsonb_build_object('ok', true);
 end $$;
 
@@ -1101,7 +1177,7 @@ begin
 end $$;
 
 -- Internal helpers are not callable from the apps.
-revoke execute on function public.app_fail(int, text), public._role(uuid), public._has_relation(uuid, uuid),
+revoke execute on function public.app_fail(int, text), public._active(uuid), public._patient_stars(uuid), public._role(uuid), public._has_relation(uuid, uuid),
   public._appt_json(bigint, uuid), public._my_conv(bigint, uuid), public._ex_json(public.exercises),
   public._doctor_json(public.doctor_profiles, text, float8, float8),
   public.handle_new_user(), public._clean_items(jsonb, boolean) from public, anon, authenticated;

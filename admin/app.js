@@ -8,6 +8,7 @@ import { SUPABASE_URL } from '../shared/config.js';
 const root = document.getElementById('app');
 let me = null;
 const call = (fn, args = {}) => api('/admin/rpc', { method: 'POST', body: { fn, args } });
+const people = { doctors: { q: '', show: 'all' }, patients: { q: '', show: 'all' } }; // search and filter stay after a change
 const bookingFilter = { status: '', pay: '', doctor: null, patient: null, label: '', q: '' };
 
 async function boot() {
@@ -135,7 +136,7 @@ async function bookings(view) {
           <div>🧑 <b>${esc(a.patient_name)}</b><br><a href="tel:${esc(a.patient_phone)}">${esc(a.patient_phone)}</a></div>
           <div>🩻 <b>${esc(a.doctor_name)}</b><br><a href="tel:${esc(a.doctor_phone)}">${esc(a.doctor_phone)}</a></div>
         </div>
-        <div class="small muted" style="margin-top:.3rem">${a.visit_type === 'home' ? '🏠 Home visit' : '🏥 ' + esc(a.clinic_name || 'Clinic')}${a.city ? ', ' + esc(a.city) : ''} · ${rupees(a.fee)}${a.commission ? ` · commission ${rupees(a.commission)}${a.commission_settled ? ' ✓' : ''}` : ''}${a.rating ? ` · ★${a.rating}` : ''}</div>
+        <div class="small muted" style="margin-top:.3rem">${a.visit_type === 'home' ? '🏠 Home visit' : '🏥 ' + esc(a.clinic_name || 'Clinic')}${a.city ? ', ' + esc(a.city) : ''} · ${rupees(a.fee)}${a.commission ? ` · commission ${rupees(a.commission)}${a.commission_settled ? ' ✓' : ''}` : ''}${a.rating ? ` · doctor got ★${a.rating}` : ''}${a.patient_rating ? ` · patient got ★${a.patient_rating}` : ''}</div>
         ${a.visit_address ? `<div class="small">📍 ${esc(a.visit_address)}${a.visit_lat != null ? ` · <a target="_blank" rel="noopener" href="${mapsLink(a.visit_lat, a.visit_lng)}">Map</a>` : ''}</div>` : ''}
         ${a.bill ? `<div class="small">🧾 Bill ${esc(a.bill.no)}: ${rupees(a.bill.total)} · paid ${rupees(a.paid_amount)}</div>` : ''}
         ${a.reason ? `<div class="small">Problem: ${esc(a.reason)}</div>` : ''}
@@ -170,16 +171,14 @@ async function bookings(view) {
 // ---------- Doctors ----------
 async function doctors(view) {
   const list = await call('admin_doctors');
-  let q = '';
   view.innerHTML = `<h1>Doctors (${list.length})</h1>
-    <input type="search" placeholder="Search name, phone, city, specialty" data-q aria-label="Search doctors">
+    ${peopleTools('doctors', list, 'Search name, phone, city, specialty')}
     <div data-list style="margin-top:.8rem"></div>`;
   const draw = () => {
-    const t = q.toLowerCase();
-    const rows = list.filter((d) => !t || [d.name, d.phone, d.city, d.specialty, d.clinic_name].some((v) => String(v || '').toLowerCase().includes(t)));
+    const rows = list.filter((d) => inFilter('doctors', d, [d.name, d.phone, d.city, d.specialty, d.clinic_name]));
     $('[data-list]', view).innerHTML = rows.length ? rows.map((d) => `<div class="card">
       <div class="flex" style="flex-wrap:nowrap"><div class="avatar">${esc(initials(d.name))}</div>
-        <div class="grow"><div class="row-title">${esc(d.name)} ${d.accepting ? '<span class="badge st-confirmed">Online</span>' : '<span class="badge st-cancelled">Hidden/offline</span>'}</div>
+        <div class="grow"><div class="row-title">${esc(d.name)} ${d.active === false ? '<span class="badge st-off">Inactive</span>' : d.accepting ? '<span class="badge st-confirmed">Online</span>' : '<span class="badge st-cancelled">Hidden/offline</span>'}</div>
           <div class="small muted">${esc(d.specialty)} · ${esc(d.clinic_name || 'no clinic name')}${d.city ? ', ' + esc(d.city) : ''} · <a href="tel:${esc(d.phone)}">${esc(d.phone)}</a></div>
           <div class="tiny muted">Joined ${esc(fmtDate(localDate(new Date(d.created_at))))} · fee ${rupees(d.fee)}${d.home_visit ? ' · home visits' : ''}
             ${!d.has_location ? ' · <b class="warn-text">no map location</b>' : ''}${!d.has_upi ? ' · <b class="warn-text">no UPI</b>' : ''}</div></div></div>
@@ -190,7 +189,8 @@ async function doctors(view) {
       </div>
       <div class="flex" style="margin-top:.6rem">
         <button class="btn ghost sm" data-bk="${d.id}" data-name="${esc(d.name)}">See bookings</button>
-        <button class="btn ${d.accepting ? 'danger' : 'ok'} sm" data-toggle="${d.id}" data-on="${d.accepting ? 0 : 1}">${d.accepting ? 'Hide from patients' : 'Show to patients'}</button>
+        ${d.active === false ? '' : `<button class="btn ghost sm" data-toggle="${d.id}" data-on="${d.accepting ? 0 : 1}">${d.accepting ? 'Hide from patients' : 'Show to patients'}</button>`}
+        ${activeButton(d)}
         ${d.commission_due ? `<button class="btn sm" data-settle="${d.id}" data-amt="${d.commission_due}">Commission received ${rupees(d.commission_due)}</button>` : ''}
       </div></div>`).join('') : `<div class="card">${empty('🩻', 'No doctors match.')}</div>`;
     $$('[data-bk]', view).forEach((b) => { b.onclick = () => goBookings({ doctor: b.dataset.bk, label: 'Doctor: ' + b.dataset.name }); });
@@ -201,6 +201,7 @@ async function doctors(view) {
         try { await busy(b, () => call('admin_set_doctor', { p_id: b.dataset.toggle, p_accepting: on })); toast(on ? 'Doctor visible' : 'Doctor hidden'); doctors(view); } catch (e) { toast(e.message, true); }
       };
     });
+    wireActive(view, list, 'doctors', doctors);
     $$('[data-settle]', view).forEach((b) => {
       b.onclick = async () => {
         if (!confirm(`Did you receive ${rupees(b.dataset.amt)} commission from this doctor?`)) return;
@@ -209,30 +210,59 @@ async function doctors(view) {
     });
   };
   draw();
-  $('[data-q]', view).oninput = (e) => { q = e.target.value; draw(); };
+  wirePeople(view, 'doctors', draw);
+}
+
+/** All / Active / Inactive buttons and the search box, shared by the Doctors and Patients pages. */
+function peopleTools(kind, list, hint) {
+  const f = people[kind], off = list.filter((x) => x.active === false).length;
+  return `<input type="search" placeholder="${hint}" data-q aria-label="Search ${kind}" value="${esc(f.q)}">
+    <div class="chips" style="margin-top:.7rem">${[['all', `All (${list.length})`], ['on', `Active (${list.length - off})`], ['off', `Inactive (${off})`]].map(([k, l]) => `<button class="chip ${f.show === k ? 'on' : ''}" data-show="${k}">${l}</button>`).join('')}</div>`;
+}
+function wirePeople(view, kind, draw) {
+  const f = people[kind];
+  $('[data-q]', view).oninput = (e) => { f.q = e.target.value; draw(); };
+  $$('[data-show]', view).forEach((b) => { b.onclick = () => { f.show = b.dataset.show; $$('[data-show]', view).forEach((x) => x.classList.toggle('on', x === b)); draw(); }; });
+}
+const inFilter = (kind, x, fields) => {
+  const f = people[kind], t = f.q.trim().toLowerCase();
+  return (f.show === 'all' || (f.show === 'on') === (x.active !== false)) && (!t || fields.some((v) => String(v || '').toLowerCase().includes(t)));
+};
+const activeButton = (x) => (x.active === false ? `<button class="btn ok sm" data-active="${x.id}">Make active</button>` : `<button class="btn danger sm" data-active="${x.id}">Make inactive</button>`);
+function wireActive(view, list, kind, reload) {
+  $$('[data-active]', view).forEach((b) => {
+    b.onclick = async () => {
+      const x = list.find((y) => y.id === b.dataset.active), on = x.active === false;
+      if (!on && !confirm(`Make ${x.name} inactive?\n\nThey cannot log in or use the app${kind === 'doctors' ? ', and patients cannot find or book them' : ''}. Nothing is deleted. You can make them active again any time.${x.upcoming ? `\n\nThey have ${x.upcoming} upcoming booking(s). These are NOT cancelled: open "See bookings" to cancel them.` : ''}`)) return;
+      try { await busy(b, () => call('admin_set_active', { p_id: x.id, p_active: on })); toast(`${x.name} is now ${on ? 'active' : 'inactive'}`); reload(view); } catch (e) { toast(e.message, true); }
+    };
+  });
 }
 
 // ---------- Patients ----------
 async function patients(view) {
   const list = await call('admin_patients');
-  let q = '';
   view.innerHTML = `<h1>Patients (${list.length})</h1>
-    <input type="search" placeholder="Search name, phone, city, problem" data-q aria-label="Search patients">
-    <div class="list" data-list style="margin-top:.8rem"></div>`;
+    ${peopleTools('patients', list, 'Search name, phone, city, problem')}
+    <div data-list style="margin-top:.8rem"></div>`;
   const draw = () => {
-    const t = q.toLowerCase();
-    const rows = list.filter((p) => !t || [p.name, p.phone, p.city, p.problem].some((v) => String(v || '').toLowerCase().includes(t)));
-    $('[data-list]', view).innerHTML = rows.length ? rows.map((p) => `<button class="row" data-p="${p.id}" data-name="${esc(p.name)}" style="width:100%;text-align:left;background:#fff;border-left:0;border-right:0;border-top:0;font:inherit;cursor:pointer">
-      <div class="avatar">${esc(initials(p.name))}</div>
-      <div class="grow"><div class="row-title ellipsis">${esc(p.name)} <span class="tiny muted">${esc(p.phone)}</span></div>
-        <div class="small muted ellipsis">${[p.age && `${p.age} yrs`, p.gender, p.city, p.problem].filter(Boolean).map(esc).join(' · ') || 'No details'}</div>
-        <div class="tiny muted">Joined ${esc(fmtDate(localDate(new Date(p.created_at))))}${p.last_visit ? ' · last visit ' + esc(fmtDate(p.last_visit)) : ''}</div></div>
-      <div class="right tiny"><b>${p.bookings}</b><span class="muted">bookings</span><span>${rupees(p.paid)}</span></div></button>`).join('')
-      : `<div class="empty">No patients match.</div>`;
+    const rows = list.filter((p) => inFilter('patients', p, [p.name, p.phone, p.city, p.problem]));
+    $('[data-list]', view).innerHTML = rows.length ? rows.map((p) => `<div class="card">
+      <div class="flex" style="flex-wrap:nowrap"><div class="avatar">${esc(initials(p.name))}</div>
+        <div class="grow"><div class="row-title">${esc(p.name)} ${p.active === false ? '<span class="badge st-off">Inactive</span>' : ''}</div>
+          <div class="small muted"><a href="tel:${esc(p.phone)}">${esc(p.phone)}</a>${[p.age && `${p.age} yrs`, p.gender, p.city, p.problem].filter(Boolean).map((v) => ' · ' + esc(v)).join('')}</div>
+          <div class="tiny muted">Joined ${esc(fmtDate(localDate(new Date(p.created_at))))}${p.last_visit ? ' · last visit ' + esc(fmtDate(p.last_visit)) : ''}</div></div></div>
+      <div class="mini-stats four">
+        <div><b>${p.bookings}</b><span>Bookings</span></div><div><b>${p.completed}</b><span>Done</span></div>
+        <div><b>${rupees(p.paid)}</b><span>Paid</span></div><div><b>${p.rating ?? '–'}</b><span>★ (${p.reviews ?? 0})</span></div>
+      </div>
+      <div class="flex" style="margin-top:.6rem"><button class="btn ghost sm" data-p="${p.id}" data-name="${esc(p.name)}">See bookings</button>${activeButton(p)}</div></div>`).join('')
+      : `<div class="card">${empty('👥', 'No patients match.')}</div>`;
     $$('[data-p]', view).forEach((b) => { b.onclick = () => goBookings({ patient: b.dataset.p, label: 'Patient: ' + b.dataset.name }); });
+    wireActive(view, list, 'patients', patients);
   };
   draw();
-  $('[data-q]', view).oninput = (e) => { q = e.target.value; draw(); };
+  wirePeople(view, 'patients', draw);
 }
 
 // ---------- Settings ----------
